@@ -8,6 +8,7 @@
     "build": "pnpm --filter \"./packages/*\" run build",
     "dev": "pnpm --filter \"./packages/*\" run dev",
     "test": "vitest run",
+    "audit": "pnpm audit --prod",
     "lint": "tsc --noEmit",
     "clean": "pnpm -r exec rimraf dist node_modules"
   },

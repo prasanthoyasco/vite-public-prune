@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
 import {
+  atomicSafePruneFile,
   isSensitiveFile,
   safeUnlinkFile,
   validateContainedPath,
@@ -94,17 +95,8 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
     }
 
     try {
-      // 2. Pre-verification before backup or deletion: verify file identity, type, hard-link count, and containment
-      const preDeletionCheck = verifyFileBeforeDeletion(targetPath, resolvedTargetDir);
-      if (!preDeletionCheck.safe) {
-        failed.push({
-          path: targetPath,
-          error: preDeletionCheck.error || 'Pre-deletion verification failed',
-        });
-        continue;
-      }
+      let destPath: string | undefined;
 
-      // 3. Backup: Only executed AFTER the target file has been strictly verified safe!
       if (resolvedBackupDir) {
         // Validate backup path containment & sensitive files
         const backupValidation = validateContainedPath(resolvedBackupDir, asset.relativePath);
@@ -117,20 +109,20 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
         }
 
         // Collision-safe destination
-        const destPath = getCollisionFreeBackupPath(resolvedBackupDir, asset.relativePath);
-        const destDir = path.dirname(destPath);
-        if (!fs.existsSync(destDir)) {
-          fs.mkdirSync(destDir, { recursive: true });
-        }
-        fs.copyFileSync(targetPath, destPath);
+        destPath = getCollisionFreeBackupPath(resolvedBackupDir, asset.relativePath);
       }
 
-      // 4. Safe unlink with descriptor-level TOCTOU verification
-      const unlinkResult = safeUnlinkFile(targetPath, resolvedTargetDir);
-      if (!unlinkResult.success) {
+      // Atomic verification, descriptor-based backup copying, and directory pinning
+      const pruneOp = atomicSafePruneFile({
+        targetPath,
+        baseDir: resolvedTargetDir,
+        backupPath: destPath,
+      });
+
+      if (!pruneOp.success) {
         failed.push({
           path: targetPath,
-          error: unlinkResult.error || 'Unlink failed',
+          error: pruneOp.error || 'Prune operation failed',
         });
         continue;
       }

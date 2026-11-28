@@ -113,26 +113,33 @@ export function validateContainedPath(
     };
   }
 
-  // 7. Canonical realpath & symlink resolution
+  // 7. Deep segment and junction/symlink resolution
   try {
     if (fs.existsSync(resolvedBase)) {
-      const realBase = fs.realpathSync(resolvedBase);
+      const realBase = fs.realpathSync.native ? fs.realpathSync.native(resolvedBase) : fs.realpathSync(resolvedBase);
 
-      if (fs.existsSync(resolvedCandidate)) {
-        // Check if candidate itself is a symbolic link
-        const lstat = fs.lstatSync(resolvedCandidate);
-        if (lstat.isSymbolicLink()) {
-          const realTarget = fs.realpathSync(resolvedCandidate);
-          const symRel = path.relative(realBase, realTarget);
-          if (symRel.startsWith('..') || path.isAbsolute(symRel)) {
-            return {
-              valid: false,
-              error: `Symlink escape detected: symlink "${candidateRelativePath}" targets outside base directory`,
-            };
+      // Check all intermediate directory segments for symlink/junction escapes
+      const segments = rel.split(/[\\/]/);
+      let currentPath = resolvedBase;
+      for (const segment of segments) {
+        currentPath = path.join(currentPath, segment);
+        if (fs.existsSync(currentPath)) {
+          const lstat = fs.lstatSync(currentPath);
+          if (lstat.isSymbolicLink()) {
+            const realTarget = fs.realpathSync.native ? fs.realpathSync.native(currentPath) : fs.realpathSync(currentPath);
+            const symRel = path.relative(realBase, realTarget);
+            if (symRel.startsWith('..') || path.isAbsolute(symRel)) {
+              return {
+                valid: false,
+                error: `Symlink/Junction escape detected: "${segment}" targets outside base directory`,
+              };
+            }
           }
         }
+      }
 
-        const realCandidate = fs.realpathSync(resolvedCandidate);
+      if (fs.existsSync(resolvedCandidate)) {
+        const realCandidate = fs.realpathSync.native ? fs.realpathSync.native(resolvedCandidate) : fs.realpathSync(resolvedCandidate);
         const realRel = path.relative(realBase, realCandidate);
         if (realRel.startsWith('..') || path.isAbsolute(realRel) || realRel === '') {
           return {
@@ -209,6 +216,115 @@ export function verifyFileBeforeDeletion(
     return { safe: true };
   } catch (err) {
     return { safe: false, error: `Pre-deletion verification failed: ${(err as Error).message}` };
+  }
+}
+
+/**
+ * Copies bytes directly from an open file descriptor to the destination path.
+ * Guarantees that the backed up file is byte-for-byte from the exact file descriptor
+ * that was validated, eliminating path substitution races.
+ */
+export function copyFromDescriptor(fd: number, destPath: string, size: number): void {
+  const destDir = path.dirname(destPath);
+  if (!fs.existsSync(destDir)) {
+    fs.mkdirSync(destDir, { recursive: true });
+  }
+
+  if (size === 0) {
+    fs.writeFileSync(destPath, Buffer.alloc(0));
+    return;
+  }
+
+  const buffer = Buffer.alloc(size);
+  let totalRead = 0;
+  while (totalRead < size) {
+    const bytesRead = fs.readSync(fd, buffer, totalRead, size - totalRead, totalRead);
+    if (bytesRead === 0) break;
+    totalRead += bytesRead;
+  }
+
+  fs.writeFileSync(destPath, buffer.subarray(0, totalRead));
+}
+
+export interface SafePruneFileOptions {
+  targetPath: string;
+  baseDir: string;
+  backupPath?: string;
+}
+
+export interface SafePruneFileResult {
+  success: boolean;
+  error?: string;
+}
+
+/**
+ * Safely prunes a file using descriptor-level verification, direct descriptor backup copying,
+ * and parent directory pinning to mitigate TOCTOU race conditions.
+ */
+export function atomicSafePruneFile(options: SafePruneFileOptions): SafePruneFileResult {
+  const { targetPath, baseDir, backupPath } = options;
+
+  // Step 1: Pre-deletion verification
+  const preCheck = verifyFileBeforeDeletion(targetPath, baseDir);
+  if (!preCheck.safe) {
+    return { success: false, error: preCheck.error };
+  }
+
+  let fd: number | null = null;
+  try {
+    // Step 2: Open file descriptor to inspect the actual file
+    fd = fs.openSync(targetPath, fs.constants.O_RDONLY);
+    const fstat = fs.fstatSync(fd);
+
+    if (!fstat.isFile()) {
+      return { success: false, error: 'Target descriptor is not a regular file' };
+    }
+
+    if (typeof fstat.nlink === 'number' && fstat.nlink > 1) {
+      return {
+        success: false,
+        error: `Hard link detected on file descriptor (link count = ${fstat.nlink})`,
+      };
+    }
+
+    // Step 3: Descriptor-based backup copy (zero path race!)
+    if (backupPath) {
+      copyFromDescriptor(fd, backupPath, fstat.size);
+    }
+
+    // Step 4: Parent directory pinning
+    const parentPath = path.dirname(targetPath);
+    const parentStatBefore = fs.statSync(parentPath);
+
+    // Verify descriptor inode did not change before closing
+    const fstatFinal = fs.fstatSync(fd);
+    if (fstatFinal.ino !== fstat.ino || fstatFinal.dev !== fstat.dev) {
+      return { success: false, error: 'File descriptor identity changed during operation' };
+    }
+
+    fs.closeSync(fd);
+    fd = null;
+
+    // Step 5: Unlink
+    fs.unlinkSync(targetPath);
+
+    // Step 6: Post-unlink parent directory verification
+    const parentStatAfter = fs.statSync(parentPath);
+    if (parentStatBefore.ino !== parentStatAfter.ino || parentStatBefore.dev !== parentStatAfter.dev) {
+      return { success: false, error: 'Parent directory was substituted during unlinking' };
+    }
+
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: (err as Error).message };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore descriptor close errors
+      }
+    }
   }
 }
 

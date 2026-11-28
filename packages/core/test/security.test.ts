@@ -135,7 +135,7 @@ describe('Security Boundaries & Threat Model Defense', () => {
 
       const validation = validateContainedPath(targetDir, 'escape-symlink.txt');
       expect(validation.valid).toBe(false);
-      expect(validation.error).toMatch(/Symlink escape detected/);
+      expect(validation.error).toMatch(/escape detected/i);
 
       // Verify pruneAssets also refuses to delete it
       const fakeAsset: AssetInfo = {
@@ -296,6 +296,58 @@ describe('Security Boundaries & Threat Model Defense', () => {
       expect(result.failed.length).toBe(1);
       // Backup folder must not contain the sensitive file
       expect(fs.existsSync(path.join(backupDir, '.env'))).toBe(false);
+    });
+
+    it('performs atomic prune with descriptor-based backup copying', async () => {
+      const backupDir = path.join(securityTestDir, 'backup');
+      const validPath = path.join(targetDir, 'removable-hero.png');
+      const fileContent = 'safe-media-content-1234567890';
+      fs.writeFileSync(validPath, fileContent);
+
+      const validAsset: AssetInfo = {
+        path: validPath,
+        relativePath: 'removable-hero.png',
+        urlPath: '/removable-hero.png',
+        fileName: 'removable-hero.png',
+        size: Buffer.byteLength(fileContent),
+        extension: '.png',
+      };
+
+      const result = await pruneAssets({
+        targetDir,
+        assets: [validAsset],
+        backupDir,
+        dryRun: false,
+      });
+
+      expect(result.failed.length).toBe(0);
+      expect(result.pruned.length).toBe(1);
+
+      // Target file should be unlinked
+      expect(fs.existsSync(validPath)).toBe(false);
+
+      // Backup file must exist and contain exact byte-for-byte content
+      const backedUpFile = path.join(backupDir, 'removable-hero.png');
+      expect(fs.existsSync(backedUpFile)).toBe(true);
+      expect(fs.readFileSync(backedUpFile, 'utf-8')).toBe(fileContent);
+    });
+
+    it('blocks deep intermediate directory junction/symlink escapes', () => {
+      const outsideDir = path.join(securityTestDir, 'outside-folder');
+      fs.mkdirSync(outsideDir, { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'secret-doc.pdf'), 'confidential');
+
+      const junctionDir = path.join(targetDir, 'linked-folder');
+      try {
+        fs.symlinkSync(outsideDir, junctionDir, 'junction');
+      } catch {
+        return;
+      }
+
+      // Candidate tries to access file via the intermediate junction: targetDir/linked-folder/secret-doc.pdf
+      const validation = validateContainedPath(targetDir, 'linked-folder/secret-doc.pdf');
+      expect(validation.valid).toBe(false);
+      expect(validation.error).toMatch(/escape detected/i);
     });
   });
 });
