@@ -9,7 +9,7 @@
     "dev": "pnpm --filter \"./packages/*\" run dev",
     "test": "vitest run",
     "audit": "pnpm audit --prod",
-    "lint": "tsc --noEmit",
+    "lint": "pnpm --filter \"./packages/*\" exec tsc --noEmit",
     "clean": "pnpm -r exec rimraf dist node_modules"
   },
   "devDependencies": {

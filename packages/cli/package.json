@@ -26,6 +26,19 @@
     "dist"
   ],
   "license": "MIT",
+  "author": "Prasanth Oyasco",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/prasanthoyasco/vite-public-prune.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/prasanthoyasco/vite-public-prune#readme",
+  "bugs": {
+    "url": "https://github.com/prasanthoyasco/vite-public-prune/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "keywords": [
     "cli",
     "media",
