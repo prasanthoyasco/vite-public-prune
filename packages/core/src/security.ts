@@ -184,8 +184,8 @@ export interface VerifyFileResult {
 }
 
 /**
- * Performs atomic Time-of-Check to Time-of-Use (TOCTOU) revalidation
- * immediately before a file is unlinked.
+ * Performs Time-of-Check to Time-of-Use (TOCTOU) revalidation
+ * immediately before a file is unlinked. Returns verified lstat stats.
  */
 export function verifyFileBeforeDeletion(
   targetPath: string,
@@ -246,6 +246,7 @@ export function verifyFileBeforeDeletion(
 /**
  * Validates that the backup destination directory and all intermediate segments
  * are canonically contained within backupBaseDir without symlink or junction escapes.
+ * Handles both existing and non-existent backupBaseDir configurations.
  */
 export function validateBackupDestination(
   backupBaseDir: string,
@@ -277,9 +278,87 @@ export function validateBackupDestination(
     };
   }
 
-  // Canonical intermediate segment validation
+  // Canonical intermediate segment and ancestor validation
   try {
-    if (fs.existsSync(resolvedBackupBase)) {
+    if (!fs.existsSync(resolvedBackupBase)) {
+      // Find the deepest existing ancestor directory
+      let currentAncestor = resolvedBackupBase;
+      while (!fs.existsSync(currentAncestor)) {
+        const parent = path.dirname(currentAncestor);
+        if (parent === currentAncestor) break;
+        currentAncestor = parent;
+      }
+
+      if (fs.existsSync(currentAncestor)) {
+        // 1. Verify the existing ancestor is a directory
+        const ancestorStat = fs.lstatSync(currentAncestor);
+        if (!ancestorStat.isDirectory() && !ancestorStat.isSymbolicLink()) {
+          return {
+            valid: false,
+            error: `Backup directory validation failed: ancestor "${currentAncestor}" is not a directory`,
+          };
+        }
+
+        // 2. Reject if the existing ancestor is a symbolic link or junction
+        if (ancestorStat.isSymbolicLink()) {
+          return {
+            valid: false,
+            error: `Backup directory validation failed: Symlink/Junction detected in ancestor directory "${currentAncestor}"`,
+          };
+        }
+
+        // 3. Validate existing ancestor chain from root to currentAncestor for symlink/junction escapes
+        const root = path.parse(currentAncestor).root;
+        const ancestorRel = path.relative(root, currentAncestor);
+        const segments = ancestorRel ? ancestorRel.split(/[\\/]/) : [];
+        let walkPath = root;
+        for (const seg of segments) {
+          if (!seg || seg === '.') continue;
+          walkPath = path.join(walkPath, seg);
+          if (fs.existsSync(walkPath)) {
+            const segStat = fs.lstatSync(walkPath);
+            if (segStat.isSymbolicLink()) {
+              const realSeg = fs.realpathSync.native ? fs.realpathSync.native(walkPath) : fs.realpathSync(walkPath);
+              const parentSeg = path.dirname(walkPath);
+              const realParent = fs.realpathSync.native ? fs.realpathSync.native(parentSeg) : fs.realpathSync(parentSeg);
+              const symRel = path.relative(realParent, realSeg);
+              if (symRel.startsWith('..') || path.isAbsolute(symRel)) {
+                return {
+                  valid: false,
+                  error: `Backup directory validation failed: Symlink/Junction escape detected in ancestor directory "${walkPath}"`,
+                };
+              }
+            }
+          }
+        }
+      }
+    } else {
+      // Existing backupBaseDir: verify it is a directory and does not escape via symlink
+      const baseStat = fs.lstatSync(resolvedBackupBase);
+      if (!baseStat.isDirectory() && !baseStat.isSymbolicLink()) {
+        return {
+          valid: false,
+          error: `Backup directory validation failed: "${backupBaseDir}" is not a directory`,
+        };
+      }
+
+      if (baseStat.isSymbolicLink()) {
+        const realBase = fs.realpathSync.native
+          ? fs.realpathSync.native(resolvedBackupBase)
+          : fs.realpathSync(resolvedBackupBase);
+        const parentBase = path.dirname(resolvedBackupBase);
+        const realParent = fs.realpathSync.native
+          ? fs.realpathSync.native(parentBase)
+          : fs.realpathSync(parentBase);
+        const baseRel = path.relative(realParent, realBase);
+        if (baseRel.startsWith('..') || path.isAbsolute(baseRel)) {
+          return {
+            valid: false,
+            error: `Backup directory validation failed: Backup base directory "${backupBaseDir}" is a symlink escaping its parent`,
+          };
+        }
+      }
+
       const realBase = fs.realpathSync.native
         ? fs.realpathSync.native(resolvedBackupBase)
         : fs.realpathSync(resolvedBackupBase);
@@ -335,7 +414,8 @@ const CHUNK_SIZE = 64 * 1024; // 64 KB bounded chunk size for memory safety
 /**
  * Copies bytes directly from an open file descriptor into an exclusively-created backup file.
  * Uses bounded 64KB memory chunks, verifies that total bytes read equals expected size,
- * uses a temporary file with atomic exclusive link promotion, and flushes to disk via fsync.
+ * uses a temporary file with fail-closed hard-link promotion (fs.linkSync), and flushes to disk via fsync.
+ * Never overwrites existing destination files, and fails closed without unsafe rename fallbacks.
  */
 export function copyFromDescriptorSafely(
   srcFd: number,
@@ -434,8 +514,10 @@ export function copyFromDescriptorSafely(
       );
     }
 
-    // Exclusive promotion: Atomically link temp file to final destination.
-    // fs.linkSync fails with EEXIST if destPath already exists, eliminating the TOCTOU overwrite race.
+    // Exclusive promotion: Atomically link temp file to final destination via fs.linkSync.
+    // fs.linkSync fails with EEXIST if destPath already exists, eliminating destination overwrite races.
+    // Fail closed: if the filesystem does not support hard links or linking fails, abort.
+    // Never fall back to existsSync() followed by renameSync() as that is vulnerable to overwrite races.
     try {
       fs.linkSync(tempPath, destPath);
       fs.unlinkSync(tempPath);
@@ -443,15 +525,9 @@ export function copyFromDescriptorSafely(
       if (linkErr.code === 'EEXIST') {
         throw new Error(`Backup destination "${destPath}" already exists (exclusive creation violated)`);
       }
-      // Fallback for filesystems that do not support hard links (e.g. FAT32, non-POSIX virtual shares)
-      if (linkErr.code === 'EPERM' || linkErr.code === 'ENOTSUP' || linkErr.code === 'EXDEV') {
-        if (fs.existsSync(destPath)) {
-          throw new Error(`Backup destination "${destPath}" already exists (exclusive creation violated)`);
-        }
-        fs.renameSync(tempPath, destPath);
-      } else {
-        throw linkErr;
-      }
+      throw new Error(
+        `Exclusive backup promotion failed: filesystem does not support hard links or link operation failed (${linkErr.code || linkErr.message}). Aborting to prevent unsafe destination overwrite.`
+      );
     }
 
     return { success: true };
@@ -483,15 +559,22 @@ export interface SafePruneFileResult {
 }
 
 /**
- * Prunes a file using multi-layered descriptor verification and verified backup copying.
+ * Prunes a file using multi-layered descriptor verification, identity cross-checks,
+ * and verified fail-closed backup copying.
  * 
- * Note on Filesystem Race Conditions:
- * Node.js standard library does not provide atomic unlink-by-file-descriptor (POSIX unlinkat).
- * MediaSweep performs strict multi-layered checks (path containment, sensitive pattern blocks,
- * descriptor validation, hard-link count checking, verified descriptor-based backups, and
- * directory consistency checks). On a shared filesystem with concurrent hostile write access,
- * complete unlink atomicity cannot be guaranteed without native kernel primitives. MediaSweep
- * assumes a trusted development and CI build environment and fails safely when assumptions are violated.
+ * Security Architecture & Path-Based Deletion Limitations:
+ * - Node.js standard library does not provide atomic unlink-by-file-descriptor (POSIX unlinkat).
+ *   Because fs.unlinkSync(targetPath) operates on paths rather than open file descriptors,
+ *   an unavoidable race window exists between closing the descriptor and unlinking the path.
+ * - What lstat/fstat identity cross-check protects against:
+ *   Cross-checking fstat (ino and dev) from fs.openSync against the pre-deletion lstat verifies
+ *   that the opened descriptor matches the exact file verified on disk, detecting any file
+ *   replacement, symlink switch, or path substitution that occurred between pre-check and descriptor open.
+ * - Remaining limitations:
+ *   On a shared filesystem with concurrent hostile local write access, absolute deletion
+ *   atomicity cannot be guaranteed without native kernel primitives. MediaSweep operates under
+ *   a trusted development and CI build environment threat model, enforcing fail-safe behavior
+ *   (fail closed on errors, descriptor identity verification, parent directory consistency checks).
  */
 export function safePruneFile(options: SafePruneFileOptions): SafePruneFileResult {
   const { targetPath, baseDir, backupPath, backupBaseDir } = options;

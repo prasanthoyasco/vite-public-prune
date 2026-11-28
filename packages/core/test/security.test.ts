@@ -406,42 +406,159 @@ describe('Security Boundaries & Threat Model Defense', () => {
       expect(res2.error).toMatch(/sensitive/i);
     });
 
-    it('enforces exclusive creation during backup and refuses to overwrite existing destination', () => {
-      const backupDir = path.join(securityTestDir, 'backup');
+    it('ensures hard-link promotion succeeds and verifies link count', () => {
+      const backupDir = path.join(securityTestDir, 'backup-link-test');
       fs.mkdirSync(backupDir, { recursive: true });
-      const destPath = path.join(backupDir, 'collision.txt');
-      fs.writeFileSync(destPath, 'original-unoverwritable-content');
+      const destPath = path.join(backupDir, 'promoted.txt');
 
-      const srcPath = path.join(targetDir, 'source.txt');
-      fs.writeFileSync(srcPath, 'new-data-attempting-overwrite');
+      const srcPath = path.join(targetDir, 'source-promote.txt');
+      const testData = 'promotion-payload-content';
+      fs.writeFileSync(srcPath, testData);
       const srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY);
 
       try {
-        const res = copyFromDescriptorSafely(srcFd, destPath, 28, backupDir);
-        expect(res.success).toBe(false);
-        expect(res.error).toMatch(/already exists \(exclusive creation violated\)/);
+        const res = copyFromDescriptorSafely(srcFd, destPath, Buffer.byteLength(testData), backupDir);
+        expect(res.success).toBe(true);
+        expect(fs.existsSync(destPath)).toBe(true);
+        expect(fs.readFileSync(destPath, 'utf-8')).toBe(testData);
 
-        // Destination must NOT be modified or overwritten
-        expect(fs.readFileSync(destPath, 'utf-8')).toBe('original-unoverwritable-content');
+        // After temporary file is unlinked, destination file should have link count 1
+        const stat = fs.statSync(destPath);
+        if (typeof stat.nlink === 'number') {
+          expect(stat.nlink).toBe(1);
+        }
+
+        // Verify no leftover temporary files in destination directory
+        const files = fs.readdirSync(backupDir);
+        expect(files.filter((f) => f.includes('.tmp.')).length).toBe(0);
       } finally {
         fs.closeSync(srcFd);
       }
     });
 
-    it('blocks intermediate symlink/junction escapes in backup destination paths', () => {
-      const backupBaseDir = path.join(securityTestDir, 'backup-root');
-      fs.mkdirSync(backupBaseDir, { recursive: true });
+    it('ensures existing destination is never overwritten during exclusive promotion', () => {
+      const backupDir = path.join(securityTestDir, 'backup-never-overwrite');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const destPath = path.join(backupDir, 'collision.txt');
+      fs.writeFileSync(destPath, 'immutable-original-backup-data');
 
-      const outsideDir = path.join(securityTestDir, 'outside-backup-target');
+      const srcPath = path.join(targetDir, 'source-collision.txt');
+      const testData = 'hostile-overwrite-attempt';
+      fs.writeFileSync(srcPath, testData);
+      const srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY);
+
+      try {
+        const res = copyFromDescriptorSafely(srcFd, destPath, Buffer.byteLength(testData), backupDir);
+        expect(res.success).toBe(false);
+        expect(res.error).toMatch(/already exists \(exclusive creation violated\)/);
+
+        // Existing file content must be completely untouched
+        expect(fs.readFileSync(destPath, 'utf-8')).toBe('immutable-original-backup-data');
+      } finally {
+        fs.closeSync(srcFd);
+      }
+    });
+
+    it('fails closed when filesystem does not support hard links without using unsafe rename fallback', () => {
+      const backupDir = path.join(securityTestDir, 'backup-fail-closed');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const destPath = path.join(backupDir, 'fail-closed-target.txt');
+
+      const srcPath = path.join(targetDir, 'source-fail-closed.txt');
+      fs.writeFileSync(srcPath, 'important-data');
+      const srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY);
+
+      // Mock fs.linkSync to simulate unsupported hard links (e.g. FAT32 or network share error)
+      const linkSpy = vi.spyOn(fs, 'linkSync').mockImplementation(() => {
+        const err: any = new Error('Function not implemented');
+        err.code = 'ENOTSUP';
+        throw err;
+      });
+
+      try {
+        const res = copyFromDescriptorSafely(srcFd, destPath, 14, backupDir);
+        expect(res.success).toBe(false);
+        expect(res.error).toMatch(/filesystem does not support hard links/i);
+
+        // Destination file must NOT have been created via any fallback
+        expect(fs.existsSync(destPath)).toBe(false);
+      } finally {
+        linkSpy.mockRestore();
+        fs.closeSync(srcFd);
+      }
+    });
+
+    it('ensures original asset remains intact when backup promotion fails', () => {
+      const backupDir = path.join(securityTestDir, 'backup-preserve-asset');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const destPath = path.join(backupDir, 'asset-backup.png');
+
+      const assetPath = path.join(targetDir, 'critical-asset.png');
+      const assetContent = 'crucial-production-asset-data';
+      fs.writeFileSync(assetPath, assetContent);
+
+      // Simulate a failure during linkSync (e.g. EPERM / disk error)
+      const linkSpy = vi.spyOn(fs, 'linkSync').mockImplementation(() => {
+        const err: any = new Error('Permission denied');
+        err.code = 'EPERM';
+        throw err;
+      });
+
+      try {
+        const pruneResult = safePruneFile({
+          targetPath: assetPath,
+          baseDir: targetDir,
+          backupPath: destPath,
+          backupBaseDir: backupDir,
+        });
+
+        expect(pruneResult.success).toBe(false);
+        expect(pruneResult.error).toMatch(/Backup failed, preserving original file/);
+
+        // The original asset must NOT be deleted
+        expect(fs.existsSync(assetPath)).toBe(true);
+        expect(fs.readFileSync(assetPath, 'utf-8')).toBe(assetContent);
+      } finally {
+        linkSpy.mockRestore();
+      }
+    });
+
+    it('safely cleans up temporary backup files when promotion fails', () => {
+      const backupDir = path.join(securityTestDir, 'backup-cleanup-temp');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const destPath = path.join(backupDir, 'dest-temp-test.txt');
+
+      const srcPath = path.join(targetDir, 'source-temp.txt');
+      fs.writeFileSync(srcPath, 'temporary-test-data');
+      const srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY);
+
+      const linkSpy = vi.spyOn(fs, 'linkSync').mockImplementation(() => {
+        const err: any = new Error('Simulated promotion failure');
+        err.code = 'EIO';
+        throw err;
+      });
+
+      try {
+        const res = copyFromDescriptorSafely(srcFd, destPath, 19, backupDir);
+        expect(res.success).toBe(false);
+
+        // Verify all temporary .tmp files are removed
+        const remainingFiles = fs.readdirSync(backupDir);
+        expect(remainingFiles.filter((f) => f.includes('.tmp.')).length).toBe(0);
+      } finally {
+        linkSpy.mockRestore();
+        fs.closeSync(srcFd);
+      }
+    });
+
+    it('rejects a non-existent backup root when an ancestor is a symlink or junction', () => {
+      const outsideDir = path.join(securityTestDir, 'outside-ancestor-target');
       fs.mkdirSync(outsideDir, { recursive: true });
 
-      const linkedBackupFolder = path.join(backupBaseDir, 'linked-folder');
+      const symlinkAncestor = path.join(securityTestDir, 'symlink-ancestor');
+      const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
       try {
-        if (process.platform === 'win32') {
-          fs.symlinkSync(outsideDir, linkedBackupFolder, 'junction');
-        } else {
-          fs.symlinkSync(outsideDir, linkedBackupFolder, 'dir');
-        }
+        fs.symlinkSync(outsideDir, symlinkAncestor, symlinkType);
       } catch (err) {
         if (process.platform === 'linux') {
           throw new Error(`Mandatory symlink creation failed: ${(err as Error).message}`);
@@ -449,7 +566,34 @@ describe('Security Boundaries & Threat Model Defense', () => {
         return;
       }
 
-      const destPath = path.join(linkedBackupFolder, 'escaped-backup.txt');
+      // nonExistentBackupRoot does NOT exist, but its ancestor is a symlink
+      const nonExistentBackupRoot = path.join(symlinkAncestor, 'non-existent-backup');
+      const destPath = path.join(nonExistentBackupRoot, 'file.txt');
+
+      const validation = validateBackupDestination(nonExistentBackupRoot, destPath);
+      expect(validation.valid).toBe(false);
+      expect(validation.error).toMatch(/Symlink\/Junction/i);
+    });
+
+    it('rejects an existing backup root with a junction escape', () => {
+      const backupBaseDir = path.join(securityTestDir, 'backup-junction-root');
+      fs.mkdirSync(backupBaseDir, { recursive: true });
+
+      const outsideDir = path.join(securityTestDir, 'outside-junction-target');
+      fs.mkdirSync(outsideDir, { recursive: true });
+
+      const junctionFolder = path.join(backupBaseDir, 'linked-escape');
+      const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+      try {
+        fs.symlinkSync(outsideDir, junctionFolder, symlinkType);
+      } catch (err) {
+        if (process.platform === 'linux') {
+          throw new Error(`Mandatory junction creation failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      const destPath = path.join(junctionFolder, 'escaped.txt');
       const validation = validateBackupDestination(backupBaseDir, destPath);
       expect(validation.valid).toBe(false);
       expect(validation.error).toMatch(/escape detected/i);
