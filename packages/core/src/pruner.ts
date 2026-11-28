@@ -1,6 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import pc from 'picocolors';
+import {
+  isSensitiveFile,
+  validateContainedPath,
+  verifyFileBeforeDeletion,
+} from './security.js';
 import type { PruneOptions, PruneResult, ScanResult } from './types.js';
 
 /**
@@ -20,30 +25,7 @@ export function formatBytes(bytes: number, decimals: number = 2): string {
  * Protects against path traversal attacks (e.g. ../../etc/passwd or symlink escapes).
  */
 export function isPathContained(baseDir: string, candidatePath: string): boolean {
-  const resolvedBase = path.resolve(baseDir);
-  const resolvedCandidate = path.resolve(candidatePath);
-
-  // 1. Lexical path containment check
-  const rel = path.relative(resolvedBase, resolvedCandidate);
-  if (rel.startsWith('..') || path.isAbsolute(rel) || rel === '') {
-    return false;
-  }
-
-  // 2. Realpath check if candidate exists to prevent symlink traversal
-  try {
-    if (fs.existsSync(resolvedBase) && fs.existsSync(resolvedCandidate)) {
-      const realBase = fs.realpathSync(resolvedBase);
-      const realCandidate = fs.realpathSync(resolvedCandidate);
-      const realRel = path.relative(realBase, realCandidate);
-      if (realRel.startsWith('..') || path.isAbsolute(realRel) || realRel === '') {
-        return false;
-      }
-    }
-  } catch {
-    // If realpath resolution fails, rely on lexical containment
-  }
-
-  return true;
+  return validateContainedPath(baseDir, candidatePath).valid;
 }
 
 /**
@@ -90,11 +72,12 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
   for (const asset of assets) {
     const targetPath = path.resolve(resolvedTargetDir, asset.relativePath);
 
-    // 1. Path traversal protection: Ensure target is inside targetDir
-    if (!isPathContained(resolvedTargetDir, targetPath)) {
+    // 1. Path traversal & sensitive file protection
+    const pathValidation = validateContainedPath(resolvedTargetDir, asset.relativePath);
+    if (!pathValidation.valid) {
       failed.push({
         path: targetPath,
-        error: `Path traversal detected: "${asset.relativePath}" targets outside directory "${resolvedTargetDir}"`,
+        error: pathValidation.error || 'Path validation failed',
       });
       continue;
     }
@@ -111,12 +94,12 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
 
     try {
       if (resolvedBackupDir) {
-        // Validate backup path containment
-        const initialDestPath = path.resolve(resolvedBackupDir, asset.relativePath);
-        if (!isPathContained(resolvedBackupDir, initialDestPath)) {
+        // Validate backup path containment & sensitive files
+        const backupValidation = validateContainedPath(resolvedBackupDir, asset.relativePath);
+        if (!backupValidation.valid) {
           failed.push({
             path: targetPath,
-            error: `Path traversal detected in backup target: "${asset.relativePath}" targets outside "${resolvedBackupDir}"`,
+            error: backupValidation.error || 'Backup path validation failed',
           });
           continue;
         }
@@ -128,6 +111,16 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
           fs.mkdirSync(destDir, { recursive: true });
         }
         fs.copyFileSync(targetPath, destPath);
+      }
+
+      // 2. TOCTOU atomic verification immediately before deletion
+      const preDeletionCheck = verifyFileBeforeDeletion(targetPath, resolvedTargetDir);
+      if (!preDeletionCheck.safe) {
+        failed.push({
+          path: targetPath,
+          error: preDeletionCheck.error || 'Pre-deletion verification failed',
+        });
+        continue;
       }
 
       fs.unlinkSync(targetPath);

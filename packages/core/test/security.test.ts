@@ -1,0 +1,236 @@
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  validateContainedPath,
+  verifyFileBeforeDeletion,
+  isSensitiveFile,
+  pruneAssets,
+  type AssetInfo,
+} from '../src/index.js';
+
+describe('Security Boundaries & Threat Model Defense', () => {
+  const securityTestDir = path.join(__dirname, '__temp_security_test__');
+  const targetDir = path.join(securityTestDir, 'target');
+
+  beforeEach(() => {
+    fs.mkdirSync(targetDir, { recursive: true });
+  });
+
+  afterEach(() => {
+    if (fs.existsSync(securityTestDir)) {
+      fs.rmSync(securityTestDir, { recursive: true, force: true });
+    }
+  });
+
+  describe('Path Traversal & Injection Attacks', () => {
+    it('blocks classic ../ traversal sequences', () => {
+      const res = validateContainedPath(targetDir, '../../outside.txt');
+      expect(res.valid).toBe(false);
+      expect(res.error).toMatch(/Path traversal detected/);
+    });
+
+    it('blocks nested and obfuscated traversal attempts', () => {
+      const res1 = validateContainedPath(targetDir, 'sub/../../outside.txt');
+      expect(res1.valid).toBe(false);
+
+      const res2 = validateContainedPath(targetDir, './../outside.txt');
+      expect(res2.valid).toBe(false);
+    });
+
+    it('blocks Windows UNC paths (\\\\server\\share)', () => {
+      const res1 = validateContainedPath(targetDir, '\\\\malicious-server\\share\\file.txt');
+      expect(res1.valid).toBe(false);
+      expect(res1.error).toMatch(/UNC paths are strictly prohibited/);
+
+      const res2 = validateContainedPath(targetDir, '//malicious-server/share/file.txt');
+      expect(res2.valid).toBe(false);
+      expect(res2.error).toMatch(/UNC paths are strictly prohibited/);
+    });
+
+    it('blocks Windows drive letter paths', () => {
+      const res = validateContainedPath(targetDir, 'C:\\Windows\\System32\\calc.exe');
+      expect(res.valid).toBe(false);
+      expect(res.error).toMatch(/Drive letter paths are prohibited/);
+    });
+
+    it('blocks null byte injection attacks', () => {
+      const res = validateContainedPath(targetDir, 'image.png\0.evil');
+      expect(res.valid).toBe(false);
+      expect(res.error).toMatch(/prohibited null byte/);
+    });
+
+    it('blocks empty or invalid path input', () => {
+      const res1 = validateContainedPath(targetDir, '');
+      expect(res1.valid).toBe(false);
+
+      const res2 = validateContainedPath(targetDir, null as unknown as string);
+      expect(res2.valid).toBe(false);
+    });
+  });
+
+  describe('Sensitive Files Shield', () => {
+    it('detects and blocks all sensitive file patterns', () => {
+      const sensitiveFiles = [
+        '.env',
+        '.env.local',
+        '.env.production',
+        'id_rsa',
+        'id_ed25519',
+        'id_rsa.pub',
+        'server.key',
+        'cert.pem',
+        'credentials.json',
+        '.git/config',
+        '.gitignore',
+        'package.json',
+        'package-lock.json',
+        'pnpm-lock.yaml',
+        'tsconfig.json',
+        'vite.config.ts',
+        'node_modules/evil.js',
+      ];
+
+      for (const file of sensitiveFiles) {
+        expect(isSensitiveFile(file)).toBe(true);
+
+        const validation = validateContainedPath(targetDir, file);
+        expect(validation.valid).toBe(false);
+        expect(validation.error).toMatch(/sensitive file/);
+      }
+    });
+
+    it('allows legitimate media assets inside target directory', () => {
+      const validAssets = [
+        'images/banner.png',
+        'media/promo.mp4',
+        'fonts/custom.woff2',
+        'icons/arrow.svg',
+        'assets/theme-dark.css',
+      ];
+
+      for (const asset of validAssets) {
+        expect(isSensitiveFile(asset)).toBe(false);
+        const validation = validateContainedPath(targetDir, asset);
+        expect(validation.valid).toBe(true);
+      }
+    });
+  });
+
+  describe('Symlink Attacks', () => {
+    it('detects and blocks symlinks pointing outside the target directory', () => {
+      const outsideSecret = path.join(securityTestDir, 'outside-secret.txt');
+      fs.writeFileSync(outsideSecret, 'super-confidential-keys');
+
+      const symlinkPath = path.join(targetDir, 'escape-symlink.txt');
+      try {
+        fs.symlinkSync(outsideSecret, symlinkPath, 'file');
+      } catch {
+        // Skip if symlinks require admin on current Windows configuration
+        return;
+      }
+
+      const validation = validateContainedPath(targetDir, 'escape-symlink.txt');
+      expect(validation.valid).toBe(false);
+      expect(validation.error).toMatch(/Symlink escape detected/);
+
+      // Verify pruneAssets also refuses to delete it
+      const fakeAsset: AssetInfo = {
+        path: symlinkPath,
+        relativePath: 'escape-symlink.txt',
+        urlPath: '/escape-symlink.txt',
+        fileName: 'escape-symlink.txt',
+        size: 25,
+        extension: '.txt',
+      };
+
+      const pruneResult = pruneAssets({
+        targetDir,
+        assets: [fakeAsset],
+        dryRun: false,
+      });
+
+      return pruneResult.then((res) => {
+        expect(res.pruned.length).toBe(0);
+        expect(res.failed.length).toBe(1);
+        expect(fs.existsSync(outsideSecret)).toBe(true);
+      });
+    });
+  });
+
+  describe('TOCTOU & Race Condition Protection', () => {
+    it('refuses deletion if target was replaced with a directory', () => {
+      const dirPath = path.join(targetDir, 'race-dir');
+      fs.mkdirSync(dirPath, { recursive: true });
+
+      const check = verifyFileBeforeDeletion(dirPath, targetDir);
+      expect(check.safe).toBe(false);
+      expect(check.error).toMatch(/Target is a directory/);
+    });
+
+    it('refuses deletion if file does not exist', () => {
+      const missing = path.join(targetDir, 'missing.png');
+      const check = verifyFileBeforeDeletion(missing, targetDir);
+      expect(check.safe).toBe(false);
+      expect(check.error).toMatch(/File does not exist/);
+    });
+
+    it('refuses deletion if target resolves to sensitive file', () => {
+      const envPath = path.join(targetDir, '.env');
+      fs.writeFileSync(envPath, 'SECRET=123');
+
+      const check = verifyFileBeforeDeletion(envPath, targetDir);
+      expect(check.safe).toBe(false);
+      expect(check.error).toMatch(/sensitive file/);
+    });
+  });
+
+  describe('End-to-End Pruner Defense', () => {
+    it('blocks pruneAssets when given an asset targeting sensitive file', async () => {
+      const sensitivePath = path.join(targetDir, '.env');
+      fs.writeFileSync(sensitivePath, 'API_KEY=top_secret');
+
+      const sensitiveAsset: AssetInfo = {
+        path: sensitivePath,
+        relativePath: '.env',
+        urlPath: '/.env',
+        fileName: '.env',
+        size: 18,
+        extension: '',
+      };
+
+      const result = await pruneAssets({
+        targetDir,
+        assets: [sensitiveAsset],
+        dryRun: false,
+      });
+
+      expect(result.pruned.length).toBe(0);
+      expect(result.failed.length).toBe(1);
+      expect(result.failed[0].error).toMatch(/sensitive file/);
+      expect(fs.existsSync(sensitivePath)).toBe(true);
+      expect(fs.readFileSync(sensitivePath, 'utf-8')).toBe('API_KEY=top_secret');
+    });
+
+    it('blocks pruneAssets with UNC path traversal', async () => {
+      const uncAsset: AssetInfo = {
+        path: '\\\\remote-server\\share\\data.png',
+        relativePath: '\\\\remote-server\\share\\data.png',
+        urlPath: '/data.png',
+        fileName: 'data.png',
+        size: 100,
+        extension: '.png',
+      };
+
+      const result = await pruneAssets({
+        targetDir,
+        assets: [uncAsset],
+        dryRun: false,
+      });
+
+      expect(result.pruned.length).toBe(0);
+      expect(result.failed.length).toBe(1);
+      expect(result.failed[0].error).toMatch(/UNC paths are strictly prohibited/);
+    });
+  });
+});
