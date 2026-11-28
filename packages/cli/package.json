@@ -25,6 +25,15 @@
   "files": [
     "dist"
   ],
+  "license": "MIT",
+  "keywords": [
+    "cli",
+    "media",
+    "prune",
+    "unused-assets",
+    "public",
+    "cleanup"
+  ],
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch"

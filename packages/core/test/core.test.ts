@@ -337,4 +337,71 @@ describe('@mediasweep/core', () => {
     const referencedNames = result.referencedAssets.map((a) => a.fileName);
     expect(referencedNames).toContain('manual.pdf');
   });
+
+  it('handles duplicate filenames in different directories accurately', async () => {
+    fs.mkdirSync(path.join(publicDir, 'theme-a'), { recursive: true });
+    fs.mkdirSync(path.join(publicDir, 'theme-b'), { recursive: true });
+    fs.writeFileSync(path.join(publicDir, 'theme-a', 'icon.png'), 'theme-a-icon');
+    fs.writeFileSync(path.join(publicDir, 'theme-b', 'icon.png'), 'theme-b-icon');
+
+    // Only theme-a/icon.png is explicitly referenced
+    fs.writeFileSync(
+      path.join(srcDir, 'Theme.tsx'),
+      `export const themeIcon = '/theme-a/icon.png';`
+    );
+
+    const result = await scanAssets({
+      publicDir,
+      srcDirs: [srcDir],
+      cwd: testDir,
+    });
+
+    const referencedRelPaths = result.referencedAssets.map((a) => a.relativePath);
+    const unreferencedRelPaths = result.unreferencedAssets.map((a) => a.relativePath);
+
+    expect(referencedRelPaths).toContain('theme-a/icon.png');
+    expect(unreferencedRelPaths).toContain('theme-b/icon.png');
+  });
+
+  it('gracefully handles missing publicDir and empty folders without crashing', async () => {
+    const nonExistentDir = path.join(testDir, 'does-not-exist');
+    const result = await scanAssets({
+      publicDir: nonExistentDir,
+      srcDirs: [srcDir],
+      cwd: testDir,
+    });
+
+    expect(result.allAssets.length).toBe(0);
+    expect(result.referencedAssets.length).toBe(0);
+    expect(result.unreferencedAssets.length).toBe(0);
+    expect(result.totalBytes).toBe(0);
+    expect(result.unreadableFiles).toEqual([]);
+  });
+
+  it('reports failed deletions when target file cannot be removed', async () => {
+    // Attempt to prune an asset where target is a non-empty directory or invalid path
+    const fakeAsset = {
+      path: path.join(publicDir, 'not-removable'),
+      relativePath: 'not-removable',
+      urlPath: '/not-removable',
+      fileName: 'not-removable',
+      size: 100,
+      extension: '',
+    };
+
+    // Create a directory at that path instead of a file so fs.unlinkSync fails
+    const dirAsFile = path.join(publicDir, 'not-removable');
+    fs.mkdirSync(dirAsFile, { recursive: true });
+    fs.writeFileSync(path.join(dirAsFile, 'child.txt'), 'child');
+
+    const pruneResult = await pruneAssets({
+      targetDir: publicDir,
+      assets: [fakeAsset],
+      dryRun: false,
+    });
+
+    expect(pruneResult.failed.length).toBe(1);
+    expect(pruneResult.failed[0].path).toBe(dirAsFile);
+    expect(pruneResult.pruned.length).toBe(0);
+  });
 });

@@ -258,8 +258,8 @@ export function isAssetReferenced(
     }
   }
 
-  // 6. Filename check with word boundaries (for unique filenames, e.g. imported or referenced by name)
-  if (fileName.length >= 4) {
+  // 6. Filename check with word boundaries (for root-level assets, e.g. imported or referenced directly)
+  if (!relativePath.includes('/') && fileName.length >= 4) {
     const escapedName = fileName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const regex = new RegExp(`['"\`/(]${escapedName}['"\`?\\s)#]`, 'i');
     if (regex.test(index.combinedSource)) {

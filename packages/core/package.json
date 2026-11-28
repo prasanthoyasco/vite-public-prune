@@ -21,6 +21,15 @@
   "files": [
     "dist"
   ],
+  "license": "MIT",
+  "keywords": [
+    "vite",
+    "tree-shaking",
+    "public",
+    "prune",
+    "assets",
+    "media"
+  ],
   "scripts": {
     "build": "tsup",
     "dev": "tsup --watch"
