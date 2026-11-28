@@ -243,8 +243,11 @@ describe('Security Boundaries & Threat Model Defense', () => {
 
       try {
         fs.linkSync(originalPath, hardlinkPath);
-      } catch {
-        // Skip if filesystem does not support hard links
+      } catch (err) {
+        // Hardlinks are mandatory on Linux and Windows platforms
+        if (process.platform === 'linux' || process.platform === 'win32') {
+          throw new Error(`Mandatory hard-link creation failed on ${process.platform}: ${(err as Error).message}`);
+        }
         return;
       }
 
@@ -340,7 +343,11 @@ describe('Security Boundaries & Threat Model Defense', () => {
       const junctionDir = path.join(targetDir, 'linked-folder');
       try {
         fs.symlinkSync(outsideDir, junctionDir, 'junction');
-      } catch {
+      } catch (err) {
+        // On Windows, directory junctions are mandatory
+        if (process.platform === 'win32') {
+          throw new Error(`Mandatory Windows junction creation failed: ${(err as Error).message}`);
+        }
         return;
       }
 
@@ -348,6 +355,52 @@ describe('Security Boundaries & Threat Model Defense', () => {
       const validation = validateContainedPath(targetDir, 'linked-folder/secret-doc.pdf');
       expect(validation.valid).toBe(false);
       expect(validation.error).toMatch(/escape detected/i);
+    });
+
+    it('streams large files in bounded chunks with size verification during backup', async () => {
+      const backupDir = path.join(securityTestDir, 'backup');
+      const largeFilePath = path.join(targetDir, 'large-video.mp4');
+      const oneMbBuffer = Buffer.alloc(1024 * 1024, 'A');
+      fs.writeFileSync(largeFilePath, oneMbBuffer);
+
+      const largeAsset: AssetInfo = {
+        path: largeFilePath,
+        relativePath: 'large-video.mp4',
+        urlPath: '/large-video.mp4',
+        fileName: 'large-video.mp4',
+        size: oneMbBuffer.length,
+        extension: '.mp4',
+      };
+
+      const result = await pruneAssets({
+        targetDir,
+        assets: [largeAsset],
+        backupDir,
+        dryRun: false,
+      });
+
+      expect(result.failed.length).toBe(0);
+      expect(result.pruned.length).toBe(1);
+      expect(fs.existsSync(largeFilePath)).toBe(false);
+
+      const backedUpFile = path.join(backupDir, 'large-video.mp4');
+      expect(fs.existsSync(backedUpFile)).toBe(true);
+      expect(fs.statSync(backedUpFile).size).toBe(oneMbBuffer.length);
+    });
+
+    it('validates the configured base directory itself against files and sensitive paths', () => {
+      // Base directory is a regular file instead of a directory
+      const filePathAsBase = path.join(securityTestDir, 'not-a-dir.txt');
+      fs.writeFileSync(filePathAsBase, 'content');
+
+      const res1 = validateContainedPath(filePathAsBase, 'image.png');
+      expect(res1.valid).toBe(false);
+      expect(res1.error).toMatch(/is not a directory/);
+
+      // Base directory is a sensitive path
+      const res2 = validateContainedPath(path.join(securityTestDir, '.env'), 'image.png');
+      expect(res2.valid).toBe(false);
+      expect(res2.error).toMatch(/sensitive/i);
     });
   });
 });

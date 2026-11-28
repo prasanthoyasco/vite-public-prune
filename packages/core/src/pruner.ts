@@ -4,7 +4,7 @@ import pc from 'picocolors';
 import {
   atomicSafePruneFile,
   isSensitiveFile,
-  safeUnlinkFile,
+  safePruneFile,
   validateContainedPath,
   verifyFileBeforeDeletion,
 } from './security.js';
@@ -112,11 +112,12 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
         destPath = getCollisionFreeBackupPath(resolvedBackupDir, asset.relativePath);
       }
 
-      // Atomic verification, descriptor-based backup copying, and directory pinning
-      const pruneOp = atomicSafePruneFile({
+      // Multi-layered verification, bounded descriptor backup copying, and directory consistency
+      const pruneOp = safePruneFile({
         targetPath,
         baseDir: resolvedTargetDir,
         backupPath: destPath,
+        backupBaseDir: resolvedBackupDir,
       });
 
       if (!pruneOp.success) {

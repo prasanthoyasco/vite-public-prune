@@ -96,6 +96,24 @@ export function validateContainedPath(
   const resolvedBase = path.resolve(baseDir);
   const resolvedCandidate = path.resolve(resolvedBase, candidateRelativePath);
 
+  // Validate the configured base directory itself
+  if (isSensitiveFile(resolvedBase)) {
+    return {
+      valid: false,
+      error: `Security violation: Base directory "${baseDir}" is a protected sensitive path`,
+    };
+  }
+
+  if (fs.existsSync(resolvedBase)) {
+    const baseStat = fs.lstatSync(resolvedBase);
+    if (!baseStat.isDirectory()) {
+      return {
+        valid: false,
+        error: `Invalid base directory: "${baseDir}" is not a directory`,
+      };
+    }
+  }
+
   // 5. Lexical containment check
   const rel = path.relative(resolvedBase, resolvedCandidate);
   if (rel.startsWith('..') || path.isAbsolute(rel) || rel === '') {
@@ -219,37 +237,116 @@ export function verifyFileBeforeDeletion(
   }
 }
 
+const CHUNK_SIZE = 64 * 1024; // 64 KB bounded chunk size for memory safety
+
 /**
- * Copies bytes directly from an open file descriptor to the destination path.
- * Guarantees that the backed up file is byte-for-byte from the exact file descriptor
- * that was validated, eliminating path substitution races.
+ * Copies bytes directly from an open file descriptor into an exclusively-created backup file.
+ * Uses bounded 64KB memory chunks, verifies that total bytes read equals expected size,
+ * uses a temporary file with atomic rename, and flushes to disk via fsync.
  */
-export function copyFromDescriptor(fd: number, destPath: string, size: number): void {
+export function copyFromDescriptorSafely(
+  srcFd: number,
+  destPath: string,
+  expectedSize: number,
+  backupBaseDir?: string
+): { success: boolean; error?: string } {
   const destDir = path.dirname(destPath);
+
+  // Validate that destDir is contained within backupBaseDir
+  if (backupBaseDir) {
+    const resolvedBackupBase = path.resolve(backupBaseDir);
+    const resolvedDestDir = path.resolve(destDir);
+    const rel = path.relative(resolvedBackupBase, resolvedDestDir);
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      return {
+        success: false,
+        error: `Backup directory validation failed: destination directory "${destDir}" escapes backup base "${backupBaseDir}"`,
+      };
+    }
+  }
+
   if (!fs.existsSync(destDir)) {
     fs.mkdirSync(destDir, { recursive: true });
   }
 
-  if (size === 0) {
-    fs.writeFileSync(destPath, Buffer.alloc(0));
-    return;
-  }
+  // Generate unique temp file path in the same destination directory for atomic rename
+  const tempPath = `${destPath}.tmp.${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
+  let destFd: number | null = null;
 
-  const buffer = Buffer.alloc(size);
-  let totalRead = 0;
-  while (totalRead < size) {
-    const bytesRead = fs.readSync(fd, buffer, totalRead, size - totalRead, totalRead);
-    if (bytesRead === 0) break;
-    totalRead += bytesRead;
-  }
+  try {
+    // Open destination with O_CREAT | O_EXCL (exclusive creation, prevents race overwrites)
+    destFd = fs.openSync(
+      tempPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+      0o600
+    );
 
-  fs.writeFileSync(destPath, buffer.subarray(0, totalRead));
+    let totalBytesCopied = 0;
+    const chunkBuffer = Buffer.alloc(CHUNK_SIZE);
+
+    while (totalBytesCopied < expectedSize) {
+      const bytesToRead = Math.min(CHUNK_SIZE, expectedSize - totalBytesCopied);
+      const bytesRead = fs.readSync(srcFd, chunkBuffer, 0, bytesToRead, totalBytesCopied);
+
+      if (bytesRead === 0) {
+        // Unexpected EOF before reaching expectedSize
+        throw new Error(
+          `Backup incomplete: descriptor reached EOF after ${totalBytesCopied} bytes, expected ${expectedSize} bytes`
+        );
+      }
+
+      fs.writeSync(destFd, chunkBuffer, 0, bytesRead);
+      totalBytesCopied += bytesRead;
+    }
+
+    if (totalBytesCopied !== expectedSize) {
+      throw new Error(
+        `Backup size mismatch: copied ${totalBytesCopied} bytes, expected ${expectedSize} bytes`
+      );
+    }
+
+    // Flush bytes to disk
+    fs.fsyncSync(destFd);
+    fs.closeSync(destFd);
+    destFd = null;
+
+    // Verify temp file stats on disk
+    const tempStat = fs.statSync(tempPath);
+    if (tempStat.size !== expectedSize) {
+      throw new Error(
+        `Backup verification failed on disk: file size is ${tempStat.size} bytes, expected ${expectedSize}`
+      );
+    }
+
+    // Check if destPath already exists to enforce exclusive creation
+    if (fs.existsSync(destPath)) {
+      throw new Error(`Backup destination "${destPath}" already exists (exclusive creation violated)`);
+    }
+
+    // Atomically move temp file to final destination
+    fs.renameSync(tempPath, destPath);
+
+    return { success: true };
+  } catch (err) {
+    if (destFd !== null) {
+      try {
+        fs.closeSync(destFd);
+      } catch {}
+    }
+    if (fs.existsSync(tempPath)) {
+      try {
+        fs.unlinkSync(tempPath);
+      } catch {}
+    }
+    return { success: false, error: (err as Error).message };
+  }
 }
 
 export interface SafePruneFileOptions {
   targetPath: string;
   baseDir: string;
   backupPath?: string;
+  backupBaseDir?: string;
 }
 
 export interface SafePruneFileResult {
@@ -258,11 +355,18 @@ export interface SafePruneFileResult {
 }
 
 /**
- * Safely prunes a file using descriptor-level verification, direct descriptor backup copying,
- * and parent directory pinning to mitigate TOCTOU race conditions.
+ * Prunes a file using multi-layered descriptor verification and verified backup copying.
+ * 
+ * Note on Filesystem Race Conditions:
+ * Node.js standard library does not provide atomic unlink-by-file-descriptor (POSIX unlinkat).
+ * MediaSweep performs strict multi-layered checks (path containment, sensitive pattern blocks,
+ * descriptor validation, hard-link count checking, verified descriptor-based backups, and
+ * directory consistency checks). On a shared filesystem with concurrent hostile write access,
+ * complete unlink atomicity cannot be guaranteed without native kernel primitives. MediaSweep
+ * assumes a trusted development and CI build environment and fails safely when assumptions are violated.
  */
-export function atomicSafePruneFile(options: SafePruneFileOptions): SafePruneFileResult {
-  const { targetPath, baseDir, backupPath } = options;
+export function safePruneFile(options: SafePruneFileOptions): SafePruneFileResult {
+  const { targetPath, baseDir, backupPath, backupBaseDir } = options;
 
   // Step 1: Pre-deletion verification
   const preCheck = verifyFileBeforeDeletion(targetPath, baseDir);
@@ -287,12 +391,19 @@ export function atomicSafePruneFile(options: SafePruneFileOptions): SafePruneFil
       };
     }
 
-    // Step 3: Descriptor-based backup copy (zero path race!)
+    // Step 3: Verified descriptor-based backup copying (bounded memory, verified size)
     if (backupPath) {
-      copyFromDescriptor(fd, backupPath, fstat.size);
+      const backupResult = copyFromDescriptorSafely(fd, backupPath, fstat.size, backupBaseDir);
+      if (!backupResult.success) {
+        // Critical fail-safe: Never delete the source file if backup verification fails!
+        return {
+          success: false,
+          error: `Backup failed, preserving original file: ${backupResult.error}`,
+        };
+      }
     }
 
-    // Step 4: Parent directory pinning
+    // Step 4: Parent directory consistency check
     const parentPath = path.dirname(targetPath);
     const parentStatBefore = fs.statSync(parentPath);
 
@@ -308,7 +419,7 @@ export function atomicSafePruneFile(options: SafePruneFileOptions): SafePruneFil
     // Step 5: Unlink
     fs.unlinkSync(targetPath);
 
-    // Step 6: Post-unlink parent directory verification
+    // Step 6: Post-unlink consistency check
     const parentStatAfter = fs.statSync(parentPath);
     if (parentStatBefore.ino !== parentStatAfter.ino || parentStatBefore.dev !== parentStatAfter.dev) {
       return { success: false, error: 'Parent directory was substituted during unlinking' };
@@ -328,49 +439,5 @@ export function atomicSafePruneFile(options: SafePruneFileOptions): SafePruneFil
   }
 }
 
-/**
- * Safely unlinks a file using descriptor-level re-verification to mitigate TOCTOU race conditions.
- */
-export function safeUnlinkFile(
-  targetPath: string,
-  baseDir: string
-): { success: boolean; error?: string } {
-  const preCheck = verifyFileBeforeDeletion(targetPath, baseDir);
-  if (!preCheck.safe) {
-    return { success: false, error: preCheck.error };
-  }
-
-  let fd: number | null = null;
-  try {
-    // Open file descriptor to check the actual open file
-    fd = fs.openSync(targetPath, fs.constants.O_RDONLY);
-    const fstat = fs.fstatSync(fd);
-
-    if (!fstat.isFile()) {
-      return { success: false, error: 'Target descriptor is not a regular file' };
-    }
-
-    if (typeof fstat.nlink === 'number' && fstat.nlink > 1) {
-      return {
-        success: false,
-        error: `Hard link detected on file descriptor (link count = ${fstat.nlink})`,
-      };
-    }
-
-    fs.closeSync(fd);
-    fd = null;
-
-    fs.unlinkSync(targetPath);
-    return { success: true };
-  } catch (err) {
-    return { success: false, error: (err as Error).message };
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        // ignore descriptor close errors
-      }
-    }
-  }
-}
+// Backward-compatible alias
+export const atomicSafePruneFile = safePruneFile;

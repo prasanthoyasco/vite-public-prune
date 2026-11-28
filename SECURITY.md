@@ -42,18 +42,22 @@ MediaSweep identifies and enforces three distinct security boundaries:
 
 ---
 
-## 2. Core Security Invariants
+## 2. Core Security Invariants & Limitations
 
 | Security Area | Enforced Protection |
 | :--- | :--- |
-| **Filesystem Isolation** | Every operation is confined to explicitly configured root directories (`targetDir`, `publicDir`, `srcDirs`). |
+| **Filesystem Isolation** | Every operation is confined to explicitly configured root directories (`targetDir`, `publicDir`, `srcDirs`). Intermediate segments and base directories are validated against traversal. |
 | **Path Traversal Defense** | Blocks `../`, relative escapes, absolute paths targeting other locations, Windows drive roots (`C:\`, `D:\`), and UNC paths (`\\server\share`). |
-| **Symlink Protection** | Inspects `lstat` before file operations. Symbolic links pointing outside the configured boundary are never followed or deleted. |
-| **TOCTOU Protection** | Revalidates the file's canonical path, file type (must be regular file, not directory or symlink), and existence immediately before deletion. |
+| **Symlink & Junction Protection** | Uses native canonical realpath checks across all intermediate segments to block symlinks and Windows NTFS directory junctions pointing outside configured boundaries. |
+| **Hard-Link Attack Defense** | Refuses deletion of multi-linked files (`nlink > 1`) to prevent shared-inode tampering. |
+| **Backup Integrity** | Copies bytes directly from the open file descriptor in bounded 64KB chunks with exact size verification, exclusive destination creation (`O_EXCL`), and atomic temp-file promotion. Original files are never deleted if backup fails. |
 | **Sensitive File Shield** | Built-in immutable blocklist rejects any operation targeting `.env*`, `.git/**`, `node_modules/**`, private keys, certificates, or project configs. |
 | **Command Execution** | Absolutely zero usage of `child_process.exec`, `execSync`, `spawn`, `eval`, or dynamic code evaluation. |
 | **Network Isolation** | Zero telemetry, zero analytics, zero external API requests. Runs 100% offline. |
 | **Conservative Classification** | Any scan error, unreadable file, or dynamic reference pattern causes assets to be preserved. |
+
+### Limitations on Concurrent Filesystem Races
+Node.js standard library does not provide atomic unlink-by-file-descriptor (`unlinkat` / `openat`). In environments where another concurrent hostile process possesses local write permissions to the same filesystem directory, absolute path-based unlink atomicity cannot be guaranteed without kernel-level primitives. MediaSweep operates under a **trusted development and CI build environment** threat model and implements defense-in-depth checks (descriptor inspection, parent directory consistency, hard-link verification) to fail safely when these invariants are breached. MediaSweep does not claim protection against attackers with root/administrative or arbitrary concurrent write access to the project directory.
 
 ---
 

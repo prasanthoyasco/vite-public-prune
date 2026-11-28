@@ -70,8 +70,13 @@ When `{ prune: true }` is enabled:
 
 ```ts
 mediaSweep({
-  // Enable actual pruning from dist/ (default: false, audit-only)
-  prune: true,
+  // Pruning Mode:
+  // - false (default): Non-destructive audit mode. Reports savings, leaves files 100% untouched.
+  // - true: Explicit opt-in. Prunes verified unreferenced assets from dist/.
+  prune: false,
+
+  // Dry-run mode: alias for audit mode (default: true)
+  dryRun: true,
 
   // Custom directories to scan for references (default: ['src'])
   srcDirs: ['src', 'components', 'pages'],
