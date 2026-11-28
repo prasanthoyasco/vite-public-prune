@@ -87,10 +87,20 @@ export function mediaSweep(options: MediaSweepOptions = {}): Plugin {
         publicDir,
         srcDirs: options.srcDirs ?? ['src'],
         cwd: root,
+        base: config.base,
         preserve: options.preserve,
         assetExtensions: options.assetExtensions,
         additionalContent: bundleContents,
       });
+
+      if (scanResult.unreadableFiles.length > 0 && logLevel !== 'silent') {
+        console.warn(
+          `\n${pc.yellow('[vite-plugin-mediasweep]')} ⚠ Warning: ${scanResult.unreadableFiles.length} source file(s) could not be read:`
+        );
+        for (const file of scanResult.unreadableFiles) {
+          console.warn(`  ${pc.gray('-')} ${file}`);
+        }
+      }
 
       if (scanResult.unreferencedAssets.length === 0) {
         if (logLevel === 'verbose') {
@@ -105,6 +115,14 @@ export function mediaSweep(options: MediaSweepOptions = {}): Plugin {
         assets: scanResult.unreferencedAssets,
         dryRun: options.dryRun ?? false,
       });
+
+      if (pruneResult.failed.length > 0 && logLevel !== 'silent') {
+        for (const item of pruneResult.failed) {
+          console.warn(
+            pc.yellow(`[vite-plugin-mediasweep] ⚠ Warning: Could not prune ${item.path}: ${item.error}`)
+          );
+        }
+      }
 
       if (logLevel !== 'silent') {
         const actionText = options.dryRun ? 'Would exclude' : 'Excluded';

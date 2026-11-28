@@ -50,6 +50,14 @@ cli
 
     console.log(formatScanSummary(scanResult));
 
+    if (scanResult.unreadableFiles.length > 0) {
+      console.warn(pc.yellow(`⚠ Warning: ${scanResult.unreadableFiles.length} source file(s) could not be read:`));
+      for (const f of scanResult.unreadableFiles) {
+        console.warn(pc.gray(`  - ${f}`));
+      }
+      console.warn(pc.yellow(`  Assets referenced in unreadable files may not be detected.\n`));
+    }
+
     if (scanResult.unreferencedAssets.length === 0) {
       return;
     }
@@ -97,14 +105,25 @@ cli
       dryRun: false,
     });
 
-    console.log(
-      pc.green(
-        `\n✔ Successfully pruned ${pruneResult.pruned.length} assets (${formatBytes(pruneResult.prunedBytes)} freed)!`
-      )
-    );
+    if (pruneResult.pruned.length > 0) {
+      console.log(
+        pc.green(
+          `\n✔ Successfully pruned ${pruneResult.pruned.length} assets (${formatBytes(pruneResult.prunedBytes)} freed)!`
+        )
+      );
+    }
 
-    if (backupDir) {
+    if (backupDir && pruneResult.pruned.length > 0) {
       console.log(pc.blue(`ℹ Backed up pruned files to: ${backupDir}`));
+    }
+
+    // Surface failed deletions if any
+    if (pruneResult.failed.length > 0) {
+      console.log(pc.bold(pc.red(`\n✖ Encountered ${pruneResult.failed.length} failure(s) during pruning:`)));
+      for (const item of pruneResult.failed) {
+        console.log(`  ${pc.red('•')} ${item.path}: ${pc.yellow(item.error)}`);
+      }
+      process.exitCode = 1;
     }
   });
 

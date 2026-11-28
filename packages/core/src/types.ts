@@ -24,6 +24,8 @@ export interface ScanOptions {
   assetExtensions?: string[];
   /** Globs to always preserve and never prune (e.g. ['robots.txt', 'favicon.ico']) */
   preserve?: string[];
+  /** Base public URL path (e.g. '/' or '/subpath/') */
+  base?: string;
   /** Working directory (default: process.cwd()) */
   cwd?: string;
   /** Additional custom text or bundle chunks to search for references */
@@ -39,6 +41,8 @@ export interface ScanResult {
   preservedAssets: AssetInfo[];
   /** All inspected assets */
   allAssets: AssetInfo[];
+  /** Source files that failed to read (assets may be preserved conservatively) */
+  unreadableFiles: string[];
   /** Total bytes of all inspected assets */
   totalBytes: number;
   /** Total bytes of unreferenced assets */

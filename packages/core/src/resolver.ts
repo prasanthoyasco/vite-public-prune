@@ -29,6 +29,7 @@ export async function scanAssets(options: ScanOptions): Promise<ScanResult> {
       unreferencedAssets: [],
       preservedAssets: [],
       allAssets: [],
+      unreadableFiles: [],
       totalBytes: 0,
       unreferencedBytes: 0,
       savingsPercentage: 0,
@@ -97,7 +98,7 @@ export async function scanAssets(options: ScanOptions): Promise<ScanResult> {
   for (const asset of allAssets) {
     if (preservedSet.has(asset.relativePath) || preservedSet.has(asset.fileName)) {
       preservedAssets.push(asset);
-    } else if (isAssetReferenced(asset.relativePath, asset.fileName, searchIndex)) {
+    } else if (isAssetReferenced(asset, searchIndex, { base: options.base })) {
       referencedAssets.push(asset);
     } else {
       unreferencedAssets.push(asset);
@@ -113,6 +114,7 @@ export async function scanAssets(options: ScanOptions): Promise<ScanResult> {
     unreferencedAssets,
     preservedAssets,
     allAssets,
+    unreadableFiles: searchIndex.unreadableFiles,
     totalBytes,
     unreferencedBytes,
     savingsPercentage: Math.round(savingsPercentage * 10) / 10,

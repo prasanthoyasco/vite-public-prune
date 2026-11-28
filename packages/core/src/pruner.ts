@@ -16,21 +16,88 @@ export function formatBytes(bytes: number, decimals: number = 2): string {
 }
 
 /**
+ * Validates that candidatePath is strictly contained inside baseDir.
+ * Protects against path traversal attacks (e.g. ../../etc/passwd or symlink escapes).
+ */
+export function isPathContained(baseDir: string, candidatePath: string): boolean {
+  const resolvedBase = path.resolve(baseDir);
+  const resolvedCandidate = path.resolve(candidatePath);
+
+  // 1. Lexical path containment check
+  const rel = path.relative(resolvedBase, resolvedCandidate);
+  if (rel.startsWith('..') || path.isAbsolute(rel) || rel === '') {
+    return false;
+  }
+
+  // 2. Realpath check if candidate exists to prevent symlink traversal
+  try {
+    if (fs.existsSync(resolvedBase) && fs.existsSync(resolvedCandidate)) {
+      const realBase = fs.realpathSync(resolvedBase);
+      const realCandidate = fs.realpathSync(resolvedCandidate);
+      const realRel = path.relative(realBase, realCandidate);
+      if (realRel.startsWith('..') || path.isAbsolute(realRel) || realRel === '') {
+        return false;
+      }
+    }
+  } catch {
+    // If realpath resolution fails, rely on lexical containment
+  }
+
+  return true;
+}
+
+/**
+ * Finds a collision-free backup path inside backupDir.
+ */
+function getCollisionFreeBackupPath(backupDir: string, relativePath: string): string {
+  const baseDestPath = path.resolve(backupDir, relativePath);
+  if (!fs.existsSync(baseDestPath)) {
+    return baseDestPath;
+  }
+
+  const ext = path.extname(baseDestPath);
+  const baseName = path.basename(baseDestPath, ext);
+  const destDir = path.dirname(baseDestPath);
+
+  let counter = 1;
+  let candidate = path.join(destDir, `${baseName}_${counter}${ext}`);
+  while (fs.existsSync(candidate)) {
+    counter++;
+    candidate = path.join(destDir, `${baseName}_${counter}${ext}`);
+  }
+
+  return candidate;
+}
+
+/**
  * Prunes unreferenced assets from targetDir (e.g. dist/ or public/).
+ * Fully hardened against path traversal, symlink escapes, and backup collisions.
  */
 export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
   const { targetDir, assets, dryRun = false, backupDir } = options;
+
+  const resolvedTargetDir = path.resolve(targetDir);
+  const resolvedBackupDir = backupDir ? path.resolve(backupDir) : undefined;
 
   const pruned: string[] = [];
   const failed: { path: string; error: string }[] = [];
   let prunedBytes = 0;
 
-  if (backupDir && !dryRun && !fs.existsSync(backupDir)) {
-    fs.mkdirSync(backupDir, { recursive: true });
+  if (resolvedBackupDir && !dryRun && !fs.existsSync(resolvedBackupDir)) {
+    fs.mkdirSync(resolvedBackupDir, { recursive: true });
   }
 
   for (const asset of assets) {
-    const targetPath = path.join(targetDir, asset.relativePath);
+    const targetPath = path.resolve(resolvedTargetDir, asset.relativePath);
+
+    // 1. Path traversal protection: Ensure target is inside targetDir
+    if (!isPathContained(resolvedTargetDir, targetPath)) {
+      failed.push({
+        path: targetPath,
+        error: `Path traversal detected: "${asset.relativePath}" targets outside directory "${resolvedTargetDir}"`,
+      });
+      continue;
+    }
 
     if (!fs.existsSync(targetPath)) {
       continue;
@@ -43,8 +110,19 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
     }
 
     try {
-      if (backupDir) {
-        const destPath = path.join(backupDir, asset.relativePath);
+      if (resolvedBackupDir) {
+        // Validate backup path containment
+        const initialDestPath = path.resolve(resolvedBackupDir, asset.relativePath);
+        if (!isPathContained(resolvedBackupDir, initialDestPath)) {
+          failed.push({
+            path: targetPath,
+            error: `Path traversal detected in backup target: "${asset.relativePath}" targets outside "${resolvedBackupDir}"`,
+          });
+          continue;
+        }
+
+        // Collision-safe destination
+        const destPath = getCollisionFreeBackupPath(resolvedBackupDir, asset.relativePath);
         const destDir = path.dirname(destPath);
         if (!fs.existsSync(destDir)) {
           fs.mkdirSync(destDir, { recursive: true });
@@ -56,14 +134,23 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
       pruned.push(targetPath);
       prunedBytes += asset.size;
 
-      // Clean empty parent directories if any
+      // Clean empty parent directories if any, strictly staying within resolvedTargetDir
       let parentDir = path.dirname(targetPath);
-      while (parentDir !== targetDir && parentDir.startsWith(targetDir)) {
-        const entries = fs.readdirSync(parentDir);
-        if (entries.length === 0) {
-          fs.rmdirSync(parentDir);
-          parentDir = path.dirname(parentDir);
-        } else {
+      while (parentDir !== resolvedTargetDir) {
+        const rel = path.relative(resolvedTargetDir, parentDir);
+        if (rel.startsWith('..') || path.isAbsolute(rel) || rel === '') {
+          break;
+        }
+
+        try {
+          const entries = fs.readdirSync(parentDir);
+          if (entries.length === 0) {
+            fs.rmdirSync(parentDir);
+            parentDir = path.dirname(parentDir);
+          } else {
+            break;
+          }
+        } catch {
           break;
         }
       }
@@ -96,6 +183,7 @@ export function formatScanSummary(scanResult: ScanResult): string {
     totalBytes,
     unreferencedBytes,
     savingsPercentage,
+    unreadableFiles = [],
   } = scanResult;
 
   const lines: string[] = [];
@@ -114,6 +202,11 @@ export function formatScanSummary(scanResult: ScanResult): string {
   lines.push(
     `  ${pc.yellow('⚠')} Unreferenced:     ${pc.bold(pc.yellow(unreferencedAssets.length.toString()))} (${pc.yellow(formatBytes(unreferencedBytes))})`
   );
+  if (unreadableFiles.length > 0) {
+    lines.push(
+      `  ${pc.magenta('!')} Unreadable files: ${pc.bold(pc.magenta(unreadableFiles.length.toString()))} (check file permissions)`
+    );
+  }
   lines.push(pc.gray('─'.repeat(50)));
 
   if (unreferencedBytes > 0) {
