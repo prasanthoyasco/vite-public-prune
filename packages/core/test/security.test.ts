@@ -599,6 +599,51 @@ describe('Security Boundaries & Threat Model Defense', () => {
       expect(validation.error).toMatch(/escape detected/i);
     });
 
+    it('rejects backup path when an ancestor symlink redirects to a sibling directory', () => {
+      const siblingDir = path.join(securityTestDir, 'sibling-backup-target');
+      fs.mkdirSync(siblingDir, { recursive: true });
+
+      const ancestorLink = path.join(securityTestDir, 'ancestor-symlink');
+      const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+      try {
+        fs.symlinkSync(siblingDir, ancestorLink, symlinkType);
+      } catch (err) {
+        if (process.platform === 'linux') {
+          throw new Error(`Mandatory symlink creation failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      // Configure backupBaseDir pointing through the ancestor symlink to a backup root
+      const backupBaseDir = path.join(ancestorLink, 'my-backup-root');
+      const destPath = path.join(backupBaseDir, 'asset.png');
+
+      const validation = validateBackupDestination(backupBaseDir, destPath);
+      expect(validation.valid).toBe(false);
+      expect(validation.error).toMatch(/escape detected|redirects to sibling/i);
+    });
+
+    it('rejects backup base directory when it is a symlink pointing to a sibling directory', () => {
+      const siblingDir = path.join(securityTestDir, 'sibling-destination');
+      fs.mkdirSync(siblingDir, { recursive: true });
+
+      const backupLink = path.join(securityTestDir, 'backup-link-root');
+      const symlinkType = process.platform === 'win32' ? 'junction' : 'dir';
+      try {
+        fs.symlinkSync(siblingDir, backupLink, symlinkType);
+      } catch (err) {
+        if (process.platform === 'linux') {
+          throw new Error(`Mandatory symlink creation failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      const destPath = path.join(backupLink, 'asset.png');
+      const validation = validateBackupDestination(backupLink, destPath);
+      expect(validation.valid).toBe(false);
+      expect(validation.error).toMatch(/symlink redirecting|escape detected/i);
+    });
+
     it('detects file identity mismatch between verification and descriptor open (race condition defense)', () => {
       const fileA = path.join(targetDir, 'file-a.txt');
       const fileB = path.join(targetDir, 'file-b.txt');

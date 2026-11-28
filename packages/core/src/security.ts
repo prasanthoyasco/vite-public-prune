@@ -280,6 +280,45 @@ export function validateBackupDestination(
 
   // Canonical intermediate segment and ancestor validation
   try {
+    // 1. Ancestor chain validation: verify that no existing ancestor segment is a symlink/junction
+    // that redirects the path to a sibling or external directory outside the configured hierarchy.
+    const root = path.parse(resolvedBackupBase).root;
+    const ancestorRel = path.relative(root, resolvedBackupBase);
+    const ancestorSegments = ancestorRel ? ancestorRel.split(/[\\/]/) : [];
+    let walkPath = root;
+
+    for (const seg of ancestorSegments) {
+      if (!seg || seg === '.') continue;
+      walkPath = path.join(walkPath, seg);
+      if (fs.existsSync(walkPath)) {
+        const segStat = fs.lstatSync(walkPath);
+        if (segStat.isSymbolicLink()) {
+          // On Darwin (macOS), /var, /tmp, and /etc are root system symlinks to /private/*
+          const isDarwinSystemSymlink =
+            process.platform === 'darwin' &&
+            (walkPath === '/var' || walkPath === '/tmp' || walkPath === '/etc');
+
+          if (!isDarwinSystemSymlink) {
+            const realSeg = fs.realpathSync.native ? fs.realpathSync.native(walkPath) : fs.realpathSync(walkPath);
+            const parentSeg = path.dirname(walkPath);
+            const realParent = fs.realpathSync.native ? fs.realpathSync.native(parentSeg) : fs.realpathSync(parentSeg);
+            const expectedSegPath = path.join(realParent, path.basename(walkPath));
+
+            const isMatch = process.platform === 'win32'
+              ? realSeg.toLowerCase() === expectedSegPath.toLowerCase()
+              : realSeg === expectedSegPath;
+
+            if (!isMatch) {
+              return {
+                valid: false,
+                error: `Backup directory validation failed: Symlink/Junction escape detected in ancestor directory "${walkPath}" (redirects to sibling or external directory "${realSeg}")`,
+              };
+            }
+          }
+        }
+      }
+    }
+
     if (!fs.existsSync(resolvedBackupBase)) {
       // Find the deepest existing ancestor directory
       let currentAncestor = resolvedBackupBase;
@@ -306,31 +345,6 @@ export function validateBackupDestination(
             error: `Backup directory validation failed: Symlink/Junction detected in ancestor directory "${currentAncestor}"`,
           };
         }
-
-        // 3. Validate existing ancestor chain from root to currentAncestor for symlink/junction escapes
-        const root = path.parse(currentAncestor).root;
-        const ancestorRel = path.relative(root, currentAncestor);
-        const segments = ancestorRel ? ancestorRel.split(/[\\/]/) : [];
-        let walkPath = root;
-        for (const seg of segments) {
-          if (!seg || seg === '.') continue;
-          walkPath = path.join(walkPath, seg);
-          if (fs.existsSync(walkPath)) {
-            const segStat = fs.lstatSync(walkPath);
-            if (segStat.isSymbolicLink()) {
-              const realSeg = fs.realpathSync.native ? fs.realpathSync.native(walkPath) : fs.realpathSync(walkPath);
-              const parentSeg = path.dirname(walkPath);
-              const realParent = fs.realpathSync.native ? fs.realpathSync.native(parentSeg) : fs.realpathSync(parentSeg);
-              const symRel = path.relative(realParent, realSeg);
-              if (symRel.startsWith('..') || path.isAbsolute(symRel)) {
-                return {
-                  valid: false,
-                  error: `Backup directory validation failed: Symlink/Junction escape detected in ancestor directory "${walkPath}"`,
-                };
-              }
-            }
-          }
-        }
       }
     } else {
       // Existing backupBaseDir: verify it is a directory and does not escape via symlink
@@ -350,11 +364,16 @@ export function validateBackupDestination(
         const realParent = fs.realpathSync.native
           ? fs.realpathSync.native(parentBase)
           : fs.realpathSync(parentBase);
-        const baseRel = path.relative(realParent, realBase);
-        if (baseRel.startsWith('..') || path.isAbsolute(baseRel)) {
+        const expectedBase = path.join(realParent, path.basename(resolvedBackupBase));
+
+        const isMatch = process.platform === 'win32'
+          ? realBase.toLowerCase() === expectedBase.toLowerCase()
+          : realBase === expectedBase;
+
+        if (!isMatch) {
           return {
             valid: false,
-            error: `Backup directory validation failed: Backup base directory "${backupBaseDir}" is a symlink escaping its parent`,
+            error: `Backup directory validation failed: Backup base directory "${backupBaseDir}" is a symlink redirecting to "${realBase}"`,
           };
         }
       }
