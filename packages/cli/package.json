@@ -1,0 +1,42 @@
+{
+  "name": "mediasweep",
+  "version": "0.1.0",
+  "description": "Interactive CLI for scanning and pruning unreferenced public media assets in any frontend project",
+  "type": "module",
+  "bin": {
+    "mediasweep": "./dist/cli.mjs",
+    "prune-media": "./dist/cli.mjs"
+  },
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.mjs",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.mjs"
+      },
+      "require": {
+        "types": "./dist/index.d.cts",
+        "default": "./dist/index.cjs"
+      }
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsup",
+    "dev": "tsup --watch"
+  },
+  "dependencies": {
+    "@mediasweep/core": "workspace:*",
+    "cac": "^6.7.14",
+    "picocolors": "^1.1.1",
+    "prompts": "^2.4.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.6",
+    "@types/prompts": "^2.4.9"
+  }
+}
