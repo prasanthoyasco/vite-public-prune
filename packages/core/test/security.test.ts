@@ -125,8 +125,11 @@ describe('Security Boundaries & Threat Model Defense', () => {
       const symlinkPath = path.join(targetDir, 'escape-symlink.txt');
       try {
         fs.symlinkSync(outsideSecret, symlinkPath, 'file');
-      } catch {
-        // Skip if symlinks require admin on current Windows configuration
+      } catch (err) {
+        // On non-Windows platforms (Linux/macOS CI), symlinks must never fail to create
+        if (process.platform !== 'win32') {
+          throw new Error(`Failed to create symlink on ${process.platform}: ${(err as Error).message}`);
+        }
         return;
       }
 
@@ -231,6 +234,68 @@ describe('Security Boundaries & Threat Model Defense', () => {
       expect(result.pruned.length).toBe(0);
       expect(result.failed.length).toBe(1);
       expect(result.failed[0].error).toMatch(/UNC paths are strictly prohibited/);
+    });
+
+    it('blocks deletion of multi-linked files (hard-link attack defense)', async () => {
+      const originalPath = path.join(targetDir, 'source-file.png');
+      const hardlinkPath = path.join(targetDir, 'hardlink-file.png');
+      fs.writeFileSync(originalPath, 'hardlink-test-data');
+
+      try {
+        fs.linkSync(originalPath, hardlinkPath);
+      } catch {
+        // Skip if filesystem does not support hard links
+        return;
+      }
+
+      const hardlinkAsset: AssetInfo = {
+        path: hardlinkPath,
+        relativePath: 'hardlink-file.png',
+        urlPath: '/hardlink-file.png',
+        fileName: 'hardlink-file.png',
+        size: 18,
+        extension: '.png',
+      };
+
+      const result = await pruneAssets({
+        targetDir,
+        assets: [hardlinkAsset],
+        dryRun: false,
+      });
+
+      expect(result.pruned.length).toBe(0);
+      expect(result.failed.length).toBe(1);
+      expect(result.failed[0].error).toMatch(/Hard link detected/);
+
+      // Both original and hard-linked file must remain completely intact
+      expect(fs.existsSync(originalPath)).toBe(true);
+      expect(fs.existsSync(hardlinkPath)).toBe(true);
+    });
+
+    it('never copies invalid or unverified files into backup directory', async () => {
+      const backupDir = path.join(securityTestDir, 'backup');
+      const sensitivePath = path.join(targetDir, '.env');
+      fs.writeFileSync(sensitivePath, 'DATABASE_PASSWORD=secret');
+
+      const sensitiveAsset: AssetInfo = {
+        path: sensitivePath,
+        relativePath: '.env',
+        urlPath: '/.env',
+        fileName: '.env',
+        size: 24,
+        extension: '',
+      };
+
+      const result = await pruneAssets({
+        targetDir,
+        assets: [sensitiveAsset],
+        backupDir,
+        dryRun: false,
+      });
+
+      expect(result.failed.length).toBe(1);
+      // Backup folder must not contain the sensitive file
+      expect(fs.existsSync(path.join(backupDir, '.env'))).toBe(false);
     });
   });
 });

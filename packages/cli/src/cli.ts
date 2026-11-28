@@ -51,11 +51,23 @@ cli
     console.log(formatScanSummary(scanResult));
 
     if (scanResult.unreadableFiles.length > 0) {
-      console.warn(pc.yellow(`⚠ Warning: ${scanResult.unreadableFiles.length} source file(s) could not be read:`));
+      console.error(
+        pc.bold(
+          pc.red(
+            `\n⛔ Aborting destructive pruning: Reference scanning was incomplete because ${scanResult.unreadableFiles.length} source file(s) could not be read:`
+          )
+        )
+      );
       for (const f of scanResult.unreadableFiles) {
-        console.warn(pc.gray(`  - ${f}`));
+        console.error(pc.red(`  • ${f}`));
       }
-      console.warn(pc.yellow(`  Assets referenced in unreadable files may not be detected.\n`));
+      console.error(
+        pc.yellow(
+          `\nFail-safe policy: MediaSweep will not prune any assets when source code inspection is incomplete. Fix file read permissions and retry.\n`
+        )
+      );
+      process.exitCode = 1;
+      return;
     }
 
     if (scanResult.unreferencedAssets.length === 0) {

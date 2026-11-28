@@ -11,8 +11,14 @@ import {
 
 export interface MediaSweepOptions {
   /**
-   * Whether to run in dry-run mode (logs savings without deleting files from dist/).
+   * Whether to enable automatic pruning (deletion) of unreferenced assets from dist/.
+   * When `false` (default), runs in non-destructive audit/report mode.
    * @default false
+   */
+  prune?: boolean;
+  /**
+   * Whether to run in dry-run mode (alias for `prune: false`).
+   * @default true
    */
   dryRun?: boolean;
   /**
@@ -75,12 +81,27 @@ export function mediaSweep(options: MediaSweepOptions = {}): Plugin {
       });
 
       const bundleContents: string[] = [];
+      const unreadableBundleFiles: string[] = [];
+
       for (const file of distFiles) {
         try {
           bundleContents.push(fs.readFileSync(file, 'utf-8'));
         } catch {
-          // ignore unreadable bundle chunks
+          unreadableBundleFiles.push(file);
         }
+      }
+
+      // Fail-safe: Abort pruning if any bundle file cannot be inspected
+      if (unreadableBundleFiles.length > 0) {
+        if (logLevel !== 'silent') {
+          console.warn(
+            `\n${pc.yellow('[vite-plugin-mediasweep]')} ⚠ Aborting prune: Could not read ${unreadableBundleFiles.length} bundle file(s). Fail-safe: No assets modified in dist/.`
+          );
+          for (const f of unreadableBundleFiles) {
+            console.warn(`  ${pc.gray('-')} ${f}`);
+          }
+        }
+        return;
       }
 
       const scanResult = await scanAssets({
@@ -93,13 +114,17 @@ export function mediaSweep(options: MediaSweepOptions = {}): Plugin {
         additionalContent: bundleContents,
       });
 
-      if (scanResult.unreadableFiles.length > 0 && logLevel !== 'silent') {
-        console.warn(
-          `\n${pc.yellow('[vite-plugin-mediasweep]')} ⚠ Warning: ${scanResult.unreadableFiles.length} source file(s) could not be read:`
-        );
-        for (const file of scanResult.unreadableFiles) {
-          console.warn(`  ${pc.gray('-')} ${file}`);
+      // Fail-safe: Abort pruning if any source file could not be read
+      if (scanResult.unreadableFiles.length > 0) {
+        if (logLevel !== 'silent') {
+          console.warn(
+            `\n${pc.yellow('[vite-plugin-mediasweep]')} ⚠ Aborting prune: ${scanResult.unreadableFiles.length} source file(s) could not be read. Fail-safe: No assets modified in dist/.`
+          );
+          for (const file of scanResult.unreadableFiles) {
+            console.warn(`  ${pc.gray('-')} ${file}`);
+          }
         }
+        return;
       }
 
       if (scanResult.unreferencedAssets.length === 0) {
@@ -109,11 +134,14 @@ export function mediaSweep(options: MediaSweepOptions = {}): Plugin {
         return;
       }
 
-      // Safely prune ONLY from outDir (dist) - the developer's public/ folder is NEVER touched!
+      // Security: Audit-only (dry-run) by default! Requires explicit destructive opt-in { prune: true }.
+      const isPruneEnabled = options.prune === true || options.dryRun === false;
+      const isDryRun = !isPruneEnabled;
+
       const pruneResult = await pruneAssets({
         targetDir: outDir,
         assets: scanResult.unreferencedAssets,
-        dryRun: options.dryRun ?? false,
+        dryRun: isDryRun,
       });
 
       if (pruneResult.failed.length > 0 && logLevel !== 'silent') {
@@ -125,13 +153,18 @@ export function mediaSweep(options: MediaSweepOptions = {}): Plugin {
       }
 
       if (logLevel !== 'silent') {
-        const actionText = options.dryRun ? 'Would exclude' : 'Excluded';
         const count = scanResult.unreferencedAssets.length;
         const savedFormatted = formatBytes(pruneResult.prunedBytes);
 
-        console.log(
-          `\n${pc.bold(pc.cyan('[vite-plugin-mediasweep]'))} ${pc.green(actionText)} ${pc.bold(count.toString())} unreferenced public assets (${pc.bold(savedFormatted)} saved from dist/)`
-        );
+        if (isDryRun) {
+          console.log(
+            `\n${pc.bold(pc.cyan('[vite-plugin-mediasweep]'))} ${pc.yellow('(Audit Mode)')} Found ${pc.bold(count.toString())} unreferenced public assets (${pc.bold(savedFormatted)} potential savings in dist/). Pass ${pc.cyan('{ prune: true }')} to enable deletion.`
+          );
+        } else {
+          console.log(
+            `\n${pc.bold(pc.cyan('[vite-plugin-mediasweep]'))} ${pc.green('Excluded')} ${pc.bold(count.toString())} unreferenced public assets (${pc.bold(savedFormatted)} saved from dist/)`
+          );
+        }
 
         if (logLevel === 'verbose') {
           for (const asset of scanResult.unreferencedAssets) {

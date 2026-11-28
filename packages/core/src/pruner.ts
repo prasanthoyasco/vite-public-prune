@@ -3,6 +3,7 @@ import path from 'node:path';
 import pc from 'picocolors';
 import {
   isSensitiveFile,
+  safeUnlinkFile,
   validateContainedPath,
   verifyFileBeforeDeletion,
 } from './security.js';
@@ -93,6 +94,17 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
     }
 
     try {
+      // 2. Pre-verification before backup or deletion: verify file identity, type, hard-link count, and containment
+      const preDeletionCheck = verifyFileBeforeDeletion(targetPath, resolvedTargetDir);
+      if (!preDeletionCheck.safe) {
+        failed.push({
+          path: targetPath,
+          error: preDeletionCheck.error || 'Pre-deletion verification failed',
+        });
+        continue;
+      }
+
+      // 3. Backup: Only executed AFTER the target file has been strictly verified safe!
       if (resolvedBackupDir) {
         // Validate backup path containment & sensitive files
         const backupValidation = validateContainedPath(resolvedBackupDir, asset.relativePath);
@@ -113,17 +125,16 @@ export async function pruneAssets(options: PruneOptions): Promise<PruneResult> {
         fs.copyFileSync(targetPath, destPath);
       }
 
-      // 2. TOCTOU atomic verification immediately before deletion
-      const preDeletionCheck = verifyFileBeforeDeletion(targetPath, resolvedTargetDir);
-      if (!preDeletionCheck.safe) {
+      // 4. Safe unlink with descriptor-level TOCTOU verification
+      const unlinkResult = safeUnlinkFile(targetPath, resolvedTargetDir);
+      if (!unlinkResult.success) {
         failed.push({
           path: targetPath,
-          error: preDeletionCheck.error || 'Pre-deletion verification failed',
+          error: unlinkResult.error || 'Unlink failed',
         });
         continue;
       }
 
-      fs.unlinkSync(targetPath);
       pruned.push(targetPath);
       prunedBytes += asset.size;
 

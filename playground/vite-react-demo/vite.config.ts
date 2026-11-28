@@ -6,6 +6,7 @@ export default defineConfig({
   plugins: [
     react(),
     mediaSweep({
+      prune: true,
       logLevel: 'verbose',
     }),
   ],

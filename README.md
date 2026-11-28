@@ -50,12 +50,18 @@ import { mediaSweep } from 'vite-plugin-mediasweep';
 export default defineConfig({
   plugins: [
     react(),
-    mediaSweep(), // <-- One line!
+    // Audit-only by default (non-destructive)
+    mediaSweep({ prune: true }), // <-- Set prune: true to enable automatic pruning from dist/
   ],
 });
 ```
 
-During `vite build`, it logs:
+By default, MediaSweep runs in **Audit Mode** without modifying any files:
+```bash
+[vite-plugin-mediasweep] (Audit Mode) Found 14 unreferenced public assets (18.42 MB potential savings in dist/). Pass { prune: true } to enable deletion.
+```
+
+When `{ prune: true }` is enabled:
 ```bash
 [vite-plugin-mediasweep] Excluded 14 unreferenced public assets (18.42 MB saved from dist/)
 ```
@@ -64,8 +70,8 @@ During `vite build`, it logs:
 
 ```ts
 mediaSweep({
-  // Only report potential savings without deleting from dist/
-  dryRun: false,
+  // Enable actual pruning from dist/ (default: false, audit-only)
+  prune: true,
 
   // Custom directories to scan for references (default: ['src'])
   srcDirs: ['src', 'components', 'pages'],

@@ -190,6 +190,14 @@ export function verifyFileBeforeDeletion(
       return { safe: false, error: 'Target matches sensitive file pattern' };
     }
 
+    // Hard link defense: Prevent deleting multi-linked files (shared inodes)
+    if (typeof lstat.nlink === 'number' && lstat.nlink > 1) {
+      return {
+        safe: false,
+        error: `Hard link detected (link count = ${lstat.nlink}). Refusing to delete multi-linked file.`,
+      };
+    }
+
     // Recheck canonical containment
     const realBase = fs.realpathSync(baseDir);
     const realTarget = fs.realpathSync(targetPath);
@@ -201,5 +209,52 @@ export function verifyFileBeforeDeletion(
     return { safe: true };
   } catch (err) {
     return { safe: false, error: `Pre-deletion verification failed: ${(err as Error).message}` };
+  }
+}
+
+/**
+ * Safely unlinks a file using descriptor-level re-verification to mitigate TOCTOU race conditions.
+ */
+export function safeUnlinkFile(
+  targetPath: string,
+  baseDir: string
+): { success: boolean; error?: string } {
+  const preCheck = verifyFileBeforeDeletion(targetPath, baseDir);
+  if (!preCheck.safe) {
+    return { success: false, error: preCheck.error };
+  }
+
+  let fd: number | null = null;
+  try {
+    // Open file descriptor to check the actual open file
+    fd = fs.openSync(targetPath, fs.constants.O_RDONLY);
+    const fstat = fs.fstatSync(fd);
+
+    if (!fstat.isFile()) {
+      return { success: false, error: 'Target descriptor is not a regular file' };
+    }
+
+    if (typeof fstat.nlink === 'number' && fstat.nlink > 1) {
+      return {
+        success: false,
+        error: `Hard link detected on file descriptor (link count = ${fstat.nlink})`,
+      };
+    }
+
+    fs.closeSync(fd);
+    fd = null;
+
+    fs.unlinkSync(targetPath);
+    return { success: true };
+  } catch (err) {
+    return { success: false, error: (err as Error).message };
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore descriptor close errors
+      }
+    }
   }
 }
