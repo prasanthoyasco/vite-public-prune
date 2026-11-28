@@ -177,6 +177,12 @@ export function validateContainedPath(
   return { valid: true, resolvedPath: resolvedCandidate };
 }
 
+export interface VerifyFileResult {
+  safe: boolean;
+  error?: string;
+  stat?: fs.Stats;
+}
+
 /**
  * Performs atomic Time-of-Check to Time-of-Use (TOCTOU) revalidation
  * immediately before a file is unlinked.
@@ -184,7 +190,7 @@ export function validateContainedPath(
 export function verifyFileBeforeDeletion(
   targetPath: string,
   baseDir: string
-): { safe: boolean; error?: string } {
+): VerifyFileResult {
   // Check existence
   if (!fs.existsSync(targetPath)) {
     return { safe: false, error: 'File does not exist' };
@@ -231,10 +237,97 @@ export function verifyFileBeforeDeletion(
       return { safe: false, error: 'Canonical path resolves outside allowed directory' };
     }
 
-    return { safe: true };
+    return { safe: true, stat: lstat };
   } catch (err) {
     return { safe: false, error: `Pre-deletion verification failed: ${(err as Error).message}` };
   }
+}
+
+/**
+ * Validates that the backup destination directory and all intermediate segments
+ * are canonically contained within backupBaseDir without symlink or junction escapes.
+ */
+export function validateBackupDestination(
+  backupBaseDir: string,
+  destPath: string
+): { valid: boolean; error?: string } {
+  if (isSensitiveFile(backupBaseDir)) {
+    return {
+      valid: false,
+      error: `Security violation: Backup base directory "${backupBaseDir}" is a protected sensitive path`,
+    };
+  }
+
+  if (isSensitiveFile(destPath)) {
+    return {
+      valid: false,
+      error: `Security violation: Backup destination "${destPath}" is a protected sensitive file`,
+    };
+  }
+
+  const resolvedBackupBase = path.resolve(backupBaseDir);
+  const destDir = path.dirname(path.resolve(destPath));
+
+  // Lexical containment
+  const rel = path.relative(resolvedBackupBase, destDir);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    return {
+      valid: false,
+      error: `Backup directory validation failed: destination directory "${destDir}" escapes backup base "${backupBaseDir}"`,
+    };
+  }
+
+  // Canonical intermediate segment validation
+  try {
+    if (fs.existsSync(resolvedBackupBase)) {
+      const realBase = fs.realpathSync.native
+        ? fs.realpathSync.native(resolvedBackupBase)
+        : fs.realpathSync(resolvedBackupBase);
+
+      const segments = rel ? rel.split(/[\\/]/) : [];
+      let currentPath = resolvedBackupBase;
+      for (const segment of segments) {
+        if (!segment || segment === '.') continue;
+        currentPath = path.join(currentPath, segment);
+        if (fs.existsSync(currentPath)) {
+          const lstat = fs.lstatSync(currentPath);
+          if (lstat.isSymbolicLink()) {
+            const realTarget = fs.realpathSync.native
+              ? fs.realpathSync.native(currentPath)
+              : fs.realpathSync(currentPath);
+            const symRel = path.relative(realBase, realTarget);
+            if (symRel.startsWith('..') || path.isAbsolute(symRel)) {
+              return {
+                valid: false,
+                error: `Backup directory validation failed: Symlink/Junction escape detected in segment "${segment}"`,
+              };
+            }
+          }
+        }
+      }
+
+      // If destDir already exists, verify its canonical containment
+      if (fs.existsSync(destDir)) {
+        const realDest = fs.realpathSync.native
+          ? fs.realpathSync.native(destDir)
+          : fs.realpathSync(destDir);
+        const realRel = path.relative(realBase, realDest);
+        if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+          return {
+            valid: false,
+            error: `Backup directory validation failed: destination directory resolves outside backup base directory`,
+          };
+        }
+      }
+    }
+  } catch (err) {
+    return {
+      valid: false,
+      error: `Backup directory resolution error: ${(err as Error).message}`,
+    };
+  }
+
+  return { valid: true };
 }
 
 const CHUNK_SIZE = 64 * 1024; // 64 KB bounded chunk size for memory safety
@@ -242,7 +335,7 @@ const CHUNK_SIZE = 64 * 1024; // 64 KB bounded chunk size for memory safety
 /**
  * Copies bytes directly from an open file descriptor into an exclusively-created backup file.
  * Uses bounded 64KB memory chunks, verifies that total bytes read equals expected size,
- * uses a temporary file with atomic rename, and flushes to disk via fsync.
+ * uses a temporary file with atomic exclusive link promotion, and flushes to disk via fsync.
  */
 export function copyFromDescriptorSafely(
   srcFd: number,
@@ -252,29 +345,52 @@ export function copyFromDescriptorSafely(
 ): { success: boolean; error?: string } {
   const destDir = path.dirname(destPath);
 
-  // Validate that destDir is contained within backupBaseDir
+  // Validate backup directory containment and canonical segments if backupBaseDir provided
   if (backupBaseDir) {
-    const resolvedBackupBase = path.resolve(backupBaseDir);
-    const resolvedDestDir = path.resolve(destDir);
-    const rel = path.relative(resolvedBackupBase, resolvedDestDir);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    const dirValidation = validateBackupDestination(backupBaseDir, destPath);
+    if (!dirValidation.valid) {
       return {
         success: false,
-        error: `Backup directory validation failed: destination directory "${destDir}" escapes backup base "${backupBaseDir}"`,
+        error: dirValidation.error,
       };
     }
   }
 
   if (!fs.existsSync(destDir)) {
     fs.mkdirSync(destDir, { recursive: true });
+
+    // Verify canonical containment of newly created destDir if backupBaseDir provided
+    if (backupBaseDir && fs.existsSync(destDir)) {
+      try {
+        const resolvedBackupBase = path.resolve(backupBaseDir);
+        const realBase = fs.realpathSync.native
+          ? fs.realpathSync.native(resolvedBackupBase)
+          : fs.realpathSync(resolvedBackupBase);
+        const realDest = fs.realpathSync.native
+          ? fs.realpathSync.native(destDir)
+          : fs.realpathSync(destDir);
+        const realRel = path.relative(realBase, realDest);
+        if (realRel.startsWith('..') || path.isAbsolute(realRel)) {
+          return {
+            success: false,
+            error: `Backup directory validation failed: created directory resolves outside backup base directory`,
+          };
+        }
+      } catch (err) {
+        return {
+          success: false,
+          error: `Backup directory resolution error: ${(err as Error).message}`,
+        };
+      }
+    }
   }
 
-  // Generate unique temp file path in the same destination directory for atomic rename
+  // Generate unique temp file path in the same destination directory for exclusive promotion
   const tempPath = `${destPath}.tmp.${Date.now()}_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
   let destFd: number | null = null;
 
   try {
-    // Open destination with O_CREAT | O_EXCL (exclusive creation, prevents race overwrites)
+    // Open temporary destination with O_CREAT | O_EXCL (exclusive creation, prevents race overwrites)
     destFd = fs.openSync(
       tempPath,
       fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
@@ -318,13 +434,25 @@ export function copyFromDescriptorSafely(
       );
     }
 
-    // Check if destPath already exists to enforce exclusive creation
-    if (fs.existsSync(destPath)) {
-      throw new Error(`Backup destination "${destPath}" already exists (exclusive creation violated)`);
+    // Exclusive promotion: Atomically link temp file to final destination.
+    // fs.linkSync fails with EEXIST if destPath already exists, eliminating the TOCTOU overwrite race.
+    try {
+      fs.linkSync(tempPath, destPath);
+      fs.unlinkSync(tempPath);
+    } catch (linkErr: any) {
+      if (linkErr.code === 'EEXIST') {
+        throw new Error(`Backup destination "${destPath}" already exists (exclusive creation violated)`);
+      }
+      // Fallback for filesystems that do not support hard links (e.g. FAT32, non-POSIX virtual shares)
+      if (linkErr.code === 'EPERM' || linkErr.code === 'ENOTSUP' || linkErr.code === 'EXDEV') {
+        if (fs.existsSync(destPath)) {
+          throw new Error(`Backup destination "${destPath}" already exists (exclusive creation violated)`);
+        }
+        fs.renameSync(tempPath, destPath);
+      } else {
+        throw linkErr;
+      }
     }
-
-    // Atomically move temp file to final destination
-    fs.renameSync(tempPath, destPath);
 
     return { success: true };
   } catch (err) {
@@ -370,7 +498,7 @@ export function safePruneFile(options: SafePruneFileOptions): SafePruneFileResul
 
   // Step 1: Pre-deletion verification
   const preCheck = verifyFileBeforeDeletion(targetPath, baseDir);
-  if (!preCheck.safe) {
+  if (!preCheck.safe || !preCheck.stat) {
     return { success: false, error: preCheck.error };
   }
 
@@ -379,6 +507,14 @@ export function safePruneFile(options: SafePruneFileOptions): SafePruneFileResul
     // Step 2: Open file descriptor to inspect the actual file
     fd = fs.openSync(targetPath, fs.constants.O_RDONLY);
     const fstat = fs.fstatSync(fd);
+
+    // Cross-verify file identity between pre-deletion lstat and opened descriptor fstat
+    if (fstat.ino !== preCheck.stat.ino || fstat.dev !== preCheck.stat.dev) {
+      return {
+        success: false,
+        error: 'File identity changed between path verification and descriptor open (possible race condition)',
+      };
+    }
 
     if (!fstat.isFile()) {
       return { success: false, error: 'Target descriptor is not a regular file' };

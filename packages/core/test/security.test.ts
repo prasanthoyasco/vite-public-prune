@@ -1,9 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
   validateContainedPath,
   verifyFileBeforeDeletion,
+  validateBackupDestination,
+  safePruneFile,
+  copyFromDescriptorSafely,
   isSensitiveFile,
   pruneAssets,
   type AssetInfo,
@@ -401,6 +404,96 @@ describe('Security Boundaries & Threat Model Defense', () => {
       const res2 = validateContainedPath(path.join(securityTestDir, '.env'), 'image.png');
       expect(res2.valid).toBe(false);
       expect(res2.error).toMatch(/sensitive/i);
+    });
+
+    it('enforces exclusive creation during backup and refuses to overwrite existing destination', () => {
+      const backupDir = path.join(securityTestDir, 'backup');
+      fs.mkdirSync(backupDir, { recursive: true });
+      const destPath = path.join(backupDir, 'collision.txt');
+      fs.writeFileSync(destPath, 'original-unoverwritable-content');
+
+      const srcPath = path.join(targetDir, 'source.txt');
+      fs.writeFileSync(srcPath, 'new-data-attempting-overwrite');
+      const srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY);
+
+      try {
+        const res = copyFromDescriptorSafely(srcFd, destPath, 28, backupDir);
+        expect(res.success).toBe(false);
+        expect(res.error).toMatch(/already exists \(exclusive creation violated\)/);
+
+        // Destination must NOT be modified or overwritten
+        expect(fs.readFileSync(destPath, 'utf-8')).toBe('original-unoverwritable-content');
+      } finally {
+        fs.closeSync(srcFd);
+      }
+    });
+
+    it('blocks intermediate symlink/junction escapes in backup destination paths', () => {
+      const backupBaseDir = path.join(securityTestDir, 'backup-root');
+      fs.mkdirSync(backupBaseDir, { recursive: true });
+
+      const outsideDir = path.join(securityTestDir, 'outside-backup-target');
+      fs.mkdirSync(outsideDir, { recursive: true });
+
+      const linkedBackupFolder = path.join(backupBaseDir, 'linked-folder');
+      try {
+        if (process.platform === 'win32') {
+          fs.symlinkSync(outsideDir, linkedBackupFolder, 'junction');
+        } else {
+          fs.symlinkSync(outsideDir, linkedBackupFolder, 'dir');
+        }
+      } catch (err) {
+        if (process.platform === 'linux') {
+          throw new Error(`Mandatory symlink creation failed: ${(err as Error).message}`);
+        }
+        return;
+      }
+
+      const destPath = path.join(linkedBackupFolder, 'escaped-backup.txt');
+      const validation = validateBackupDestination(backupBaseDir, destPath);
+      expect(validation.valid).toBe(false);
+      expect(validation.error).toMatch(/escape detected/i);
+    });
+
+    it('detects file identity mismatch between verification and descriptor open (race condition defense)', () => {
+      const fileA = path.join(targetDir, 'file-a.txt');
+      const fileB = path.join(targetDir, 'file-b.txt');
+      fs.writeFileSync(fileA, 'content A');
+      fs.writeFileSync(fileB, 'content B');
+
+      // Pre-check fileA
+      const checkA = verifyFileBeforeDeletion(fileA, targetDir);
+      expect(checkA.safe).toBe(true);
+      expect(checkA.stat).toBeDefined();
+
+      // Simulate a concurrent swap of fileA with fileB between verify and open
+      const fdForB = fs.openSync(fileB, fs.constants.O_RDONLY);
+      const originalOpenSync = fs.openSync;
+      const openSpy = vi.spyOn(fs, 'openSync').mockImplementation(((p: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+        if (p === fileA) {
+          return fdForB;
+        }
+        return originalOpenSync(p, flags, mode);
+      }) as any);
+
+      try {
+        const pruneResult = safePruneFile({
+          targetPath: fileA,
+          baseDir: targetDir,
+        });
+
+        expect(pruneResult.success).toBe(false);
+        expect(pruneResult.error).toMatch(/File identity changed between path verification and descriptor open/);
+
+        // Neither file should have been deleted
+        expect(fs.existsSync(fileA)).toBe(true);
+        expect(fs.existsSync(fileB)).toBe(true);
+      } finally {
+        openSpy.mockRestore();
+        try {
+          fs.closeSync(fdForB);
+        } catch {}
+      }
     });
   });
 });
