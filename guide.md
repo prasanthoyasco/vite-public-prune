@@ -76,13 +76,20 @@ pnpm -r --filter "./packages/*" publish --dry-run --no-git-checks
 To inspect the exact files and rewritten `package.json` inside each tarball:
 
 ```powershell
-pnpm --filter @mediasweep/core pack --pack-destination ./tmp-pack
-pnpm --filter vite-plugin-mediasweep pack --pack-destination ./tmp-pack
-pnpm --filter mediasweep pack --pack-destination ./tmp-pack
+pnpm --dir packages/core pack --pack-destination ../../tmp-pack
+pnpm --dir packages/vite-plugin pack --pack-destination ../../tmp-pack
+pnpm --dir packages/cli pack --pack-destination ../../tmp-pack
 ```
 
 Verify inside the generated `.tgz` archives (especially `mediasweep` and `vite-plugin-mediasweep`):
-- `dist/` files, `README.md`, and `package.json` are included.
+
+```powershell
+tar -xOf tmp-pack/mediasweep-0.1.0.tgz package/package.json
+tar -xOf tmp-pack/vite-plugin-mediasweep-0.1.0.tgz package/package.json
+```
+
+Check that:
+- `dist/` files, `README.md`, `LICENSE`, and `package.json` are included.
 - `package.json` has `"@mediasweep/core": "0.1.0"` (NOT `"workspace:*"`).
 - `packages/cli/dist/cli.mjs` starts with `#!/usr/bin/env node`.
 
