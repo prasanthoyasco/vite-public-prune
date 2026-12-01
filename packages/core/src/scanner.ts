@@ -1,8 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import fg from 'fast-glob';
 import { DEFAULT_SCAN_EXTENSIONS } from './defaults.js';
+import { walkFiles } from './glob.js';
 import type { AssetInfo } from './types.js';
+
+const DEFAULT_IGNORED_SOURCE_DIRS = ['node_modules', 'dist', '.git', '.next', '.nuxt'];
 
 export interface CodeSearchIndex {
   /** Set of all unique words/tokens found across all source files */
@@ -103,7 +105,7 @@ export async function buildCodeSearchIndex(
   cwd: string = process.cwd(),
   additionalContent: string[] = []
 ): Promise<CodeSearchIndex> {
-  const patterns: string[] = [];
+  const filesSet = new Set<string>();
 
   for (const dir of srcDirs) {
     const absDir = path.isAbsolute(dir) ? dir : path.join(cwd, dir);
@@ -111,24 +113,33 @@ export async function buildCodeSearchIndex(
 
     const stat = fs.statSync(absDir);
     if (stat.isDirectory()) {
-      const extGlob = scanExtensions.map((e) => e.replace(/^\./, '')).join(',');
-      patterns.push(`${toPosix(dir)}/**/*.{${extGlob}}`);
-    } else {
-      patterns.push(toPosix(dir));
+      const discovered = walkFiles(absDir, {
+        dot: false,
+        absolute: true,
+        extensions: scanExtensions,
+        ignoreDirs: DEFAULT_IGNORED_SOURCE_DIRS,
+      });
+      for (const file of discovered) {
+        filesSet.add(file);
+      }
+    } else if (stat.isFile()) {
+      filesSet.add(absDir);
     }
   }
 
   // Also check for index.html in cwd if not already included
-  if (fs.existsSync(path.join(cwd, 'index.html')) && !srcDirs.includes('index.html')) {
-    patterns.push('index.html');
+  const indexHtmlPath = path.join(cwd, 'index.html');
+  if (fs.existsSync(indexHtmlPath)) {
+    try {
+      if (fs.statSync(indexHtmlPath).isFile()) {
+        filesSet.add(indexHtmlPath);
+      }
+    } catch {
+      // Ignore stat errors on index.html
+    }
   }
 
-  const files = await fg(patterns, {
-    cwd,
-    dot: false,
-    absolute: true,
-    ignore: ['**/node_modules/**', '**/dist/**', '**/.git/**', '**/.next/**', '**/.nuxt/**'],
-  });
+  const files = Array.from(filesSet);
 
   const tokens = new Set<string>();
   const extractedUrls = new Set<string>();

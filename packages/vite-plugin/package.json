@@ -1,6 +1,6 @@
 {
   "name": "vite-plugin-mediasweep",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Tree-shake and prune unreferenced public media assets from production Vite dist/ builds",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -59,7 +59,6 @@
   },
   "dependencies": {
     "@mediasweep/core": "workspace:*",
-    "fast-glob": "^3.3.2",
     "picocolors": "^1.1.1"
   },
   "devDependencies": {

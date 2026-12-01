@@ -1,6 +1,6 @@
 {
   "name": "mediasweep",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Interactive CLI for scanning and pruning unreferenced public media assets in any frontend project",
   "type": "module",
   "bin": {

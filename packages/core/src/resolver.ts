@@ -1,11 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import fg from 'fast-glob';
 import {
   DEFAULT_ASSET_EXTENSIONS,
   DEFAULT_PRESERVE_PATTERNS,
   DEFAULT_SCAN_EXTENSIONS,
 } from './defaults.js';
+import { globToRegExp, matchesAnyGlob, walkFiles } from './glob.js';
 import { buildCodeSearchIndex, isAssetReferenced, toPosix } from './scanner.js';
 import type { AssetInfo, ScanOptions, ScanResult } from './types.js';
 
@@ -36,39 +36,44 @@ export async function scanAssets(options: ScanOptions): Promise<ScanResult> {
     };
   }
 
-  // 1. Collect all assets in public directory
-  const extGlob = assetExtensions.map((e) => e.replace(/^\./, '')).join(',');
-  const assetFiles = await fg(`**/*.{${extGlob}}`, {
-    cwd: publicDir,
-    dot: true,
-    absolute: false,
-  });
+  // 1. Collect all assets and preserved files in public directory (single walk)
+  const extSet = new Set(
+    assetExtensions.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
+  );
+  const preserveMatchers = preservePatterns.map(globToRegExp);
+  const allRelativePaths = walkFiles(publicDir, { dot: true, absolute: false });
 
-  // Also collect non-media preserve files (e.g., robots.txt, CNAME)
-  const preserveFiles = await fg(preservePatterns, {
-    cwd: publicDir,
-    dot: true,
-    absolute: false,
-  });
-
-  const allRelativePaths = Array.from(new Set([...assetFiles, ...preserveFiles]));
-
-  // Build AssetInfo for each file
+  // Build AssetInfo for each tracked or preserved file
   const allAssets: AssetInfo[] = [];
+  const preservedSet = new Set<string>();
   for (const rel of allRelativePaths) {
+    const posixRel = toPosix(rel);
+    const fileName = path.basename(rel);
+    const ext = path.extname(rel).toLowerCase();
+    const isPreserved =
+      matchesAnyGlob(posixRel, preserveMatchers) || matchesAnyGlob(fileName, preserveMatchers);
+    const isTrackedAsset = extSet.has(ext);
+
+    if (!isTrackedAsset && !isPreserved) {
+      continue;
+    }
+
     const fullPath = path.join(publicDir, rel);
     try {
       const stat = fs.statSync(fullPath);
       if (!stat.isFile()) continue;
 
-      const posixRel = toPosix(rel);
+      if (isPreserved) {
+        preservedSet.add(posixRel);
+      }
+
       allAssets.push({
         path: fullPath,
         relativePath: posixRel,
         urlPath: `/${posixRel}`,
-        fileName: path.basename(rel),
+        fileName,
         size: stat.size,
-        extension: path.extname(rel).toLowerCase(),
+        extension: ext,
       });
     } catch {
       // Skip unreadable files
@@ -87,16 +92,8 @@ export async function scanAssets(options: ScanOptions): Promise<ScanResult> {
   const unreferencedAssets: AssetInfo[] = [];
   const preservedAssets: AssetInfo[] = [];
 
-  // Check matching for preserve patterns using fast-glob match
-  const preservedSet = new Set(
-    fg.sync(preservePatterns, {
-      cwd: publicDir,
-      dot: true,
-    }).map(toPosix)
-  );
-
   for (const asset of allAssets) {
-    if (preservedSet.has(asset.relativePath) || preservedSet.has(asset.fileName)) {
+    if (preservedSet.has(asset.relativePath)) {
       preservedAssets.push(asset);
     } else if (isAssetReferenced(asset, searchIndex, { base: options.base })) {
       referencedAssets.push(asset);

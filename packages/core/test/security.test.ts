@@ -9,6 +9,9 @@ import {
   copyFromDescriptorSafely,
   isSensitiveFile,
   pruneAssets,
+  globToRegExp,
+  matchesGlob,
+  walkFiles,
   type AssetInfo,
 } from '../src/index.js';
 
@@ -683,6 +686,64 @@ describe('Security Boundaries & Threat Model Defense', () => {
           fs.closeSync(fdForB);
         } catch {}
       }
+    });
+  });
+
+  describe('Glob Matching & CWE-185 / CVE-2026-138148 Newline Bypass Defense', () => {
+    it('matches standard preserve and asset glob patterns accurately', () => {
+      expect(matchesGlob('robots.txt', 'robots.txt')).toBe(true);
+      expect(matchesGlob('sitemap-0.xml', 'sitemap*.xml')).toBe(true);
+      expect(matchesGlob('favicon-32x32.png', 'favicon*.png')).toBe(true);
+      expect(matchesGlob('.well-known/security.txt', '.well-known/**')).toBe(true);
+      expect(matchesGlob('.well-known/a/b/c', '.well-known/**')).toBe(true);
+      expect(matchesGlob('downloads/2026/guide.pdf', 'downloads/**')).toBe(true);
+      expect(matchesGlob('guide.pdf', '**/*.pdf')).toBe(true);
+      expect(matchesGlob('a/b/guide.pdf', '**/*.pdf')).toBe(true);
+      expect(matchesGlob('a/b.png', 'a/**/b.png')).toBe(true);
+      expect(matchesGlob('a/x/y/b.png', 'a/**/b.png')).toBe(true);
+      expect(matchesGlob('assets/app.js', '**/*.{js,css,html}')).toBe(true);
+      expect(matchesGlob('assets/app.png', '**/*.{js,css,html}')).toBe(false);
+    });
+
+    it('compiles globstar (**) with dotAll flag so newline characters cannot evade patterns (CVE-2026-138148)', () => {
+      const patterns = ['**/node_modules/**', '.well-known/**', 'downloads/**', '**/*.secret'];
+      for (const pattern of patterns) {
+        expect(globToRegExp(pattern).dotAll).toBe(true);
+      }
+
+      // Embedded line terminators (\n, \r, \u2028, \u2029) must NOT evade ** patterns
+      expect(matchesGlob('dir\nname/node_modules/pkg/index.js', '**/node_modules/**')).toBe(true);
+      expect(matchesGlob('node_modules/evil\nfile.js', '**/node_modules/**')).toBe(true);
+      expect(matchesGlob('.well-known/line1\nline2', '.well-known/**')).toBe(true);
+      expect(matchesGlob('.well-known/line1\r\nline2', '.well-known/**')).toBe(true);
+      expect(matchesGlob('downloads/sub\u2028dir/file\u2029.pdf', 'downloads/**')).toBe(true);
+      expect(matchesGlob('nested\ndir/hidden.secret', '**/*.secret')).toBe(true);
+    });
+
+    it('walkFiles skips ignored directories and respects dot and extension filters', () => {
+      fs.mkdirSync(path.join(targetDir, 'node_modules', 'dep'), { recursive: true });
+      fs.mkdirSync(path.join(targetDir, '.well-known'), { recursive: true });
+      fs.mkdirSync(path.join(targetDir, 'nested'), { recursive: true });
+
+      fs.writeFileSync(path.join(targetDir, 'node_modules', 'dep', 'index.js'), '');
+      fs.writeFileSync(path.join(targetDir, '.well-known', 'acme.txt'), '');
+      fs.writeFileSync(path.join(targetDir, 'nested', 'app.ts'), '');
+      fs.writeFileSync(path.join(targetDir, 'nested', 'logo.PNG'), '');
+
+      const sourceFiles = walkFiles(targetDir, {
+        dot: false,
+        extensions: ['.ts', '.js'],
+        ignoreDirs: ['node_modules'],
+      });
+      expect(sourceFiles).toEqual(['nested/app.ts']);
+
+      const dotAssets = walkFiles(targetDir, {
+        dot: true,
+        ignoreDirs: ['node_modules'],
+      });
+      expect(dotAssets).toContain('.well-known/acme.txt');
+      expect(dotAssets).toContain('nested/logo.PNG');
+      expect(dotAssets).not.toContain('node_modules/dep/index.js');
     });
   });
 });

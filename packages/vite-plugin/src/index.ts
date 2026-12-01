@@ -1,12 +1,12 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import fg from 'fast-glob';
 import pc from 'picocolors';
 import type { Plugin, ResolvedConfig } from 'vite';
 import {
   formatBytes,
   pruneAssets,
   scanAssets,
+  walkFiles,
 } from '@mediasweep/core';
 
 export interface MediaSweepOptions {
@@ -75,8 +75,8 @@ export function mediaSweep(options: MediaSweepOptions = {}): Plugin {
       }
 
       // Read compiled bundle files in dist/ (e.g. CSS url() references or minified JS)
-      const distFiles = await fg(['**/*.{js,css,html}'], {
-        cwd: outDir,
+      const distFiles = walkFiles(outDir, {
+        extensions: ['.js', '.css', '.html'],
         absolute: true,
       });
 

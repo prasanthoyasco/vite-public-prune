@@ -1,6 +1,6 @@
 {
   "name": "@mediasweep/core",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Core analysis, reference detection and asset pruning engine for MediaSweep",
   "type": "module",
   "main": "./dist/index.cjs",
@@ -48,7 +48,6 @@
     "dev": "tsup --watch"
   },
   "dependencies": {
-    "fast-glob": "^3.3.2",
     "picocolors": "^1.1.1"
   },
   "devDependencies": {
